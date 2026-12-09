@@ -1,0 +1,511 @@
+import { evaluateEntry } from "./strategy";
+import { barsSince, decideExit, protectiveLevels, type ExitDecision } from "./exits";
+import { completedH4, evaluateAdaptiveEntry, manageAdaptive } from "./strategy";
+import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME } from "./timeframes";
+import { mergeConfig, type StrategyConfig } from "./types";
+import type { Candle } from "./types";
+
+/**
+ * Backtest: replay the live engine's technical side over history.
+ *
+ * The point of a backtest is to tell the truth about what the bot WOULD have
+ * done, so it runs the exact same code the cron runs — evaluateEntry on 1h
+ * with the 4h direction gate, protectiveLevels for stop/target, decideExit on
+ * every bar — and nothing else. No AI: the AI filter is a live-trading aid,
+ * and replaying thousands of Groq calls would be neither cheap nor honest.
+ *
+ * Simplifications that are stated in the report rather than hidden:
+ *  - one open position per symbol, at most `maxOpenTrades` at once (0 = none),
+ *  - entries fill at the bar's close, exits at the stop/target level (or the
+ *    bar's open when it gapped through), same as the live engine,
+ *  - taker fee on both sides, no slippage,
+ *  - position size = min(risk-based, maxPositionQuotePct) of current equity.
+ */
+
+export const BACKTEST_FEE_PCT = 0.1;
+
+export interface BacktestTrade {
+  symbol: string;
+  entry_ts: number;
+  exit_ts: number;
+  entry_price: number;
+  exit_price: number;
+  stop_loss: number;
+  take_profit: number;
+  amount: number;
+  cost: number;
+  pnl: number;
+  /** Net of both fees. */
+  net_pnl: number;
+  pnl_pct: number;
+  fees: number;
+  bars: number;
+  entry_reason: string;
+  exit_reason: string;
+  exit_kind: "stop" | "target" | "indicator" | "end";
+  /** AdaptiveTrend: the trailing stop at the time of exit (0 for classic trades). */
+  trailing_stop?: number;
+  confidence: number;
+}
+
+export interface BacktestReport {
+  symbol: string;
+  bars: number;
+  from: number;
+  to: number;
+  trades: BacktestTrade[];
+  stats: {
+    trades: number;
+    wins: number;
+    losses: number;
+    win_rate: number;
+    gross_pnl: number;
+    fees: number;
+    net_pnl: number;
+    net_pnl_pct: number;
+    max_drawdown_pct: number;
+    avg_bars: number;
+    avg_win_pct: number;
+    avg_loss_pct: number;
+    profit_factor: number | null;
+    /**
+     * Trades the 4h gate refused that the 1h setup alone would have taken.
+     * Estimated from every 4th such bar (scaled ×4) to stay inside the CPU budget.
+     */
+    blocked_by_4h: number;
+    /** Setups the indicators produced before any gate. */
+    setups: number;
+  };
+  equity_curve: Array<{ ts: number; equity: number }>;
+}
+
+export interface BacktestOptions {
+  startBalance?: number;
+  feePct?: number;
+  /** Apply the 4h direction gate (default true). Turn off to measure what it buys you. */
+  use4h?: boolean;
+  /** Minimum bars of history before the first entry is allowed (indicator warm-up). */
+  warmup?: number;
+  /**
+   * BTC 1h closes over the same period (oldest first, aligned by timestamp is
+   * not required — the lookup is by ts). AdaptiveTrend reads relative strength
+   * and the BTC regime from it; without it those two filters are simply off.
+   */
+  btcCandles?: Candle[];
+}
+
+const DAY_MS = 24 * 60 * 60_000;
+
+function round(value: number, digits = 2): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
+}
+
+/**
+ * Size a position the way risk.ts does: risk `riskPerTradePct` of equity over
+ * the stop distance, capped at `maxPositionQuotePct` of equity.
+ */
+function positionSize(equity: number, entry: number, stop: number, config: StrategyConfig): number {
+  const risk = config.risk;
+  const stopDistance = Math.abs(entry - stop) || entry * 0.02;
+  const riskAmount = (equity * (risk.riskPerTradePct || 1)) / 100;
+  const costByRisk = (riskAmount / stopDistance) * entry;
+  const maxCost = (equity * (risk.maxPositionQuotePct || 20)) / 100;
+  return Math.max(0, Math.min(costByRisk, maxCost));
+}
+
+/**
+ * Incremental 1h → 4h aggregation for a replay loop that walks one bar at a
+ * time. Only the newest 4h bucket is touched per step; the finished buckets
+ * are reused. The result is the same as `aggregateCandles(candles.slice(0, i+1))`
+ * at every step, at a fraction of the cost.
+ */
+class TrendAggregator {
+  private readonly bucket: number;
+  private readonly bars: Candle[] = [];
+  private lastBucket = -1;
+
+  constructor(target: string) {
+    this.bucket = timeframeMs(target);
+  }
+
+  /** Feed the next 1h bar; returns the 4h series as seen at that bar. */
+  push(c: Candle): Candle[] {
+    const b = Math.floor(c.ts / this.bucket);
+    if (b !== this.lastBucket) {
+      this.bars.push({ ts: b * this.bucket, open: c.open, high: c.high, low: c.low, close: c.close, volume: c.volume });
+      this.lastBucket = b;
+    } else {
+      const cur = this.bars[this.bars.length - 1];
+      cur.high = Math.max(cur.high, c.high);
+      cur.low = Math.min(cur.low, c.low);
+      cur.close = c.close;
+      cur.volume += c.volume;
+    }
+    return this.bars;
+  }
+}
+
+/**
+ * Run one symbol. `candles` are 1h bars, oldest first. The function never
+ * looks ahead: at bar i it only sees candles[0..i].
+ */
+export function backtestSymbol(
+  symbol: string,
+  candles: Candle[],
+  rawConfig: Partial<StrategyConfig> | StrategyConfig,
+  options: BacktestOptions = {},
+): BacktestReport {
+  const config = mergeConfig(rawConfig);
+  const adaptive = config.kind === "adaptive";
+  const startBalance = options.startBalance ?? 1000;
+  const feePct = options.feePct ?? BACKTEST_FEE_PCT;
+  const use4h = options.use4h !== false;
+  const warmup = options.warmup ?? 120; // 120 h = 30 4h bars: the slow SMA needs 26, plus room
+  const maxOpen = config.risk.maxOpenTrades > 0 ? config.risk.maxOpenTrades : Number.POSITIVE_INFINITY;
+  // The live engine sees the last 300 bars of 1h and nothing more; the replay
+  // shows the indicators the same window. It also keeps each step O(300)
+  // instead of O(i), which is what keeps a 90-day run inside the CPU budget.
+  const WINDOW = 300;
+  // BTC benchmark for AdaptiveTrend, indexed by bar ts. The engine reads the
+  // last 300 1h bars of BTC; the replay hands it the same window.
+  const btcByTs = new Map<number, number>();
+  const btcTs: number[] = [];
+  if (adaptive && options.btcCandles) {
+    for (const c of options.btcCandles) {
+      btcByTs.set(c.ts, c.close);
+      btcTs.push(c.ts);
+    }
+  }
+  /** The 300 BTC 1h bars up to and including `ts`, as the engine would see them. */
+  const btcWindow = (ts: number): Candle[] | null => {
+    if (!btcTs.length) return null;
+    let lo = 0;
+    let hi = btcTs.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (btcTs[mid] <= ts) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx < 0) return null;
+    const from = Math.max(0, idx + 1 - WINDOW);
+    const out: Candle[] = [];
+    for (let k = from; k <= idx; k += 1) out.push({ ts: btcTs[k], open: 0, high: 0, low: 0, close: btcByTs.get(btcTs[k]) ?? 0, volume: 0 });
+    return out;
+  };
+  // Daily closes for relative strength and the regime. They come from the WHOLE
+  // loaded history, not the 300-bar window: 60 daily bars are 1440 hourly ones.
+  // Only completed days count — the day containing `ts` is still forming.
+  // The evaluator only needs the last ~90 closes (60-day regime + 30-day RS),
+  // so a growing pointer hands back a short tail instead of copying the whole
+  // array on every one of the 4440 bars — that copy blew the CPU budget.
+  const DAY = timeframeMs(DAILY_TIMEFRAME);
+  const DAILY_TAIL = 90;
+  const toDaily = (series: Candle[]): Array<{ ts: number; close: number }> => aggregateCandles(series, DAILY_TIMEFRAME).map((c) => ({ ts: c.ts, close: c.close }));
+  const coinDaily = adaptive ? toDaily(candles) : [];
+  const btcDaily = adaptive && options.btcCandles ? toDaily(options.btcCandles) : [];
+  const makeDailyCursor = (daily: Array<{ ts: number; close: number }>) => {
+    let idx = -1; // last completed day for the current bar
+    let tail: number[] = [];
+    return (ts: number): number[] | null => {
+      if (!daily.length) return null;
+      const dayStart = Math.floor(ts / DAY) * DAY;
+      while (idx + 1 < daily.length && daily[idx + 1].ts < dayStart) {
+        idx += 1;
+        tail.push(daily[idx].close);
+        if (tail.length > DAILY_TAIL) tail.shift();
+      }
+      return tail.length ? tail : null;
+    };
+  };
+  const coinDailyAt = makeDailyCursor(coinDaily);
+  const btcDailyAt = makeDailyCursor(btcDaily);
+
+  let equity = startBalance;
+  let peak = equity;
+  let maxDrawdown = 0;
+  const trades: BacktestTrade[] = [];
+  const curve: Array<{ ts: number; equity: number }> = [];
+  let open: {
+    entryIndex: number;
+    entry_ts: number;
+    entry_price: number;
+    stop_loss: number;
+    take_profit: number | null;
+    trailing_stop: number | null;
+    amount: number;
+    cost: number;
+    entry_reason: string;
+    confidence: number;
+  } | null = null;
+  let setups = 0;
+  let blockedBy4h = 0;
+  let lastSignalBar = -1;
+  let openCount = 0;
+  // Stagger the sampling phase per symbol so a 5-coin run does not sample the
+  // same bar index everywhere (the estimate stays independent across coins).
+  const sampleOffset = symbol.length % 4;
+
+  const trend4h = new TrendAggregator(TREND_TIMEFRAME);
+  // Warm the aggregator with the bars before the first decision so the 4h
+  // series is complete from the first step on.
+  for (let k = 0; k < warmup && k < candles.length; k += 1) trend4h.push(candles[k]);
+
+  for (let i = warmup; i < candles.length; i += 1) {
+    // The window the indicators see: the last WINDOW bars up to and including i.
+    const from = Math.max(0, i + 1 - WINDOW);
+    const window = candles.slice(from, i + 1);
+    const bar = candles[i];
+    const higher = use4h ? higherTrend(trend4h.push(bar)) : null;
+
+    // 1. Manage the open position on this bar, exactly like the engine does:
+    //    only bars since the last check, stop on the low, target on the high.
+    if (open) {
+      const since = candles[i - 1].ts;
+      const sinceWindow = barsSince(window, since);
+      let exit: ExitDecision | null = null;
+      if (adaptive) {
+        // AdaptiveTrend: exit on the 1h close, ratchet on the completed 4h bar.
+        const step = manageAdaptive(completedH4(window), sinceWindow, config, {
+          avg_price: open.entry_price,
+          stop_loss: open.stop_loss,
+          trailing_stop: open.trailing_stop,
+        });
+        if (step.changed) open.trailing_stop = step.trailing_stop;
+        exit = step.exit;
+      } else {
+        exit = decideExit(sinceWindow, config, {
+          amount: open.amount,
+          avg_price: open.entry_price,
+          stop_loss: open.stop_loss,
+          take_profit: open.take_profit,
+        });
+      }
+      if (exit.exit) {
+        const proceeds = open.amount * exit.price;
+        const feeOut = proceeds * (feePct / 100);
+        const feeIn = open.cost * (feePct / 100);
+        const pnl = proceeds - open.cost;
+        const fees = feeIn + feeOut;
+        const net = pnl - fees;
+        equity += net;
+        openCount -= 1;
+        trades.push({
+          symbol,
+          entry_ts: open.entry_ts,
+          exit_ts: bar.ts,
+          entry_price: open.entry_price,
+          exit_price: exit.price,
+          stop_loss: open.stop_loss,
+          take_profit: open.take_profit ?? 0,
+          trailing_stop: open.trailing_stop ?? 0,
+          amount: open.amount,
+          cost: round(open.cost, 2),
+          pnl: round(pnl, 4),
+          net_pnl: round(net, 4),
+          pnl_pct: round((net / open.cost) * 100, 2),
+          fees: round(fees, 4),
+          bars: i - open.entryIndex,
+          entry_reason: open.entry_reason,
+          exit_reason: exit.reason,
+          exit_kind: exit.kind,
+          confidence: open.confidence,
+        });
+        open = null;
+      }
+    }
+
+    // 2. Look for a new entry when flat (one position per symbol) and under the
+    //    bot's cap. A setup is evaluated once per bar; a refused one is not
+    //    retried until the next bar, same as the live engine's one-signal-per-bar rule.
+    //    A wiped-out account stops trading: in reality there is nothing left to
+    //    buy with, and letting equity go negative would only distort the curve.
+    if (!open && openCount < maxOpen && equity > startBalance * 0.05) {
+      let signal: { stop_loss: number | null; take_profit: number | null; trailing_stop?: number | null; size_factor?: number; confidence: number; reason: string } | null = null;
+      if (adaptive) {
+        const btc = btcWindow(bar.ts);
+        const btcTrend = use4h && btc && btc.length >= 120 ? higherTrend(aggregateCandles(btc, TREND_TIMEFRAME)) : null;
+        const evaluation = evaluateAdaptiveEntry(symbol, window, config, higher, {
+          btcTrend,
+          dailyCloses: coinDailyAt(bar.ts),
+          btcDailyCloses: btcDailyAt(bar.ts),
+        });
+        signal = evaluation.signal;
+      } else {
+        signal = evaluateEntry(symbol, window, config, higher).signal;
+      }
+      if (signal) {
+        setups += 1;
+        if (i !== lastSignalBar) {
+          lastSignalBar = i;
+          const entry = bar.close;
+          // AdaptiveTrend carries its own stop (hard stop or the trailing
+          // level) and has no target; classic strategies derive both from ATR.
+          const levels = adaptive
+            ? { stop_loss: Number(signal.stop_loss), take_profit: 0 }
+            : protectiveLevels(window, config, entry, {}, undefined);
+          const cost = positionSize(equity, entry, levels.stop_loss, config) * (adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1);
+          if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
+            openCount += 1;
+            open = {
+              entryIndex: i,
+              entry_ts: bar.ts,
+              entry_price: entry,
+              stop_loss: levels.stop_loss,
+              take_profit: adaptive ? null : levels.take_profit,
+              trailing_stop: adaptive ? Number(signal.trailing_stop ?? levels.stop_loss) : null,
+              amount: cost / entry,
+              cost,
+              entry_reason: signal.reason,
+              confidence: signal.confidence,
+            };
+          }
+        }
+      } else if (use4h && higher?.trend === "down" && !adaptive) {
+        // Would the 1h setup have fired on its own? That is what the gate cost
+        // (or saved). The cheap early return above means this is the expensive
+        // call (full indicator set), so it runs on every 4th such bar and the
+        // count is scaled — an estimate with a few percent error, in exchange
+        // for staying inside the worker's CPU budget on long runs.
+        if ((i + sampleOffset) % 4 === 0) {
+          const bare = evaluateEntry(symbol, window, config, null);
+          if (bare.signal) blockedBy4h += 4;
+        }
+      }
+    }
+
+    // 3. Mark to market for the drawdown.
+    const mark = open ? equity + (bar.close - open.entry_price) * open.amount : equity;
+    if (mark > peak) peak = mark;
+    const dd = peak > 0 ? ((peak - mark) / peak) * 100 : 0;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+    if (i % 6 === 0 || i === candles.length - 1) curve.push({ ts: bar.ts, equity: round(mark, 2) });
+  }
+
+  // Close whatever is still open at the last close so the report is complete.
+  if (open) {
+    const lastBar = candles[candles.length - 1];
+    const proceeds = open.amount * lastBar.close;
+    const fees = open.cost * (feePct / 100) + proceeds * (feePct / 100);
+    const pnl = proceeds - open.cost;
+    const net = pnl - fees;
+    equity += net;
+    trades.push({
+      symbol,
+      entry_ts: open.entry_ts,
+      exit_ts: lastBar.ts,
+      entry_price: open.entry_price,
+      exit_price: lastBar.close,
+      stop_loss: open.stop_loss,
+      take_profit: open.take_profit ?? 0,
+      amount: open.amount,
+      cost: round(open.cost, 2),
+      pnl: round(pnl, 4),
+      net_pnl: round(net, 4),
+      pnl_pct: round((net / open.cost) * 100, 2),
+      fees: round(fees, 4),
+      bars: candles.length - 1 - open.entryIndex,
+      entry_reason: open.entry_reason,
+      exit_reason: "Конец периода (позиция закрыта по последней цене)",
+      exit_kind: "end",
+      confidence: open.confidence,
+    });
+  }
+
+  const wins = trades.filter((t) => t.net_pnl > 0);
+  const losses = trades.filter((t) => t.net_pnl <= 0);
+  const grossWin = wins.reduce((s, t) => s + t.net_pnl, 0);
+  const grossLoss = Math.abs(losses.reduce((s, t) => s + t.net_pnl, 0));
+  const netTotal = trades.reduce((s, t) => s + t.net_pnl, 0);
+  const feesTotal = trades.reduce((s, t) => s + t.fees, 0);
+  const avg = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
+
+  return {
+    symbol,
+    bars: candles.length,
+    from: candles[warmup]?.ts ?? candles[0]?.ts ?? 0,
+    to: candles[candles.length - 1]?.ts ?? 0,
+    trades,
+    stats: {
+      trades: trades.length,
+      wins: wins.length,
+      losses: losses.length,
+      win_rate: trades.length ? round((wins.length / trades.length) * 100, 1) : 0,
+      gross_pnl: round(trades.reduce((s, t) => s + t.pnl, 0), 2),
+      fees: round(feesTotal, 2),
+      net_pnl: round(netTotal, 2),
+      net_pnl_pct: round((netTotal / startBalance) * 100, 2),
+      max_drawdown_pct: round(maxDrawdown, 2),
+      avg_bars: Math.round(avg(trades.map((t) => t.bars))),
+      avg_win_pct: round(avg(wins.map((t) => t.pnl_pct)), 2),
+      avg_loss_pct: round(avg(losses.map((t) => t.pnl_pct)), 2),
+      profit_factor: grossLoss > 0 ? round(grossWin / grossLoss, 2) : null,
+      blocked_by_4h: blockedBy4h,
+      setups,
+    },
+    equity_curve: curve,
+  };
+}
+
+/** Merge per-symbol reports into one portfolio view (equity is shared, not per symbol). */
+export function summarizeBacktest(reports: BacktestReport[], startBalance: number): {
+  stats: BacktestReport["stats"] & { symbols: number; days: number };
+  equity_curve: Array<{ ts: number; equity: number }>;
+} {
+  const all = reports.flatMap((r) => r.trades).sort((a, b) => a.exit_ts - b.exit_ts);
+  const wins = all.filter((t) => t.net_pnl > 0);
+  const losses = all.filter((t) => t.net_pnl <= 0);
+  const grossWin = wins.reduce((s, t) => s + t.net_pnl, 0);
+  const grossLoss = Math.abs(losses.reduce((s, t) => s + t.net_pnl, 0));
+  const netTotal = all.reduce((s, t) => s + t.net_pnl, 0);
+  const feesTotal = all.reduce((s, t) => s + t.fees, 0);
+  const avg = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
+
+  // Shared equity: every closed trade moves one balance, in exit order.
+  let equity = startBalance;
+  let peak = equity;
+  let maxDrawdown = 0;
+  const curve: Array<{ ts: number; equity: number }> = [];
+  for (const t of all) {
+    equity += t.net_pnl;
+    if (equity > peak) peak = equity;
+    const dd = peak > 0 ? ((peak - equity) / peak) * 100 : 0;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+    curve.push({ ts: t.exit_ts, equity: round(equity, 2) });
+  }
+
+  const from = Math.min(...reports.map((r) => r.from).filter(Boolean));
+  const to = Math.max(...reports.map((r) => r.to).filter(Boolean));
+  return {
+    stats: {
+      symbols: reports.length,
+      days: Number.isFinite(from) && Number.isFinite(to) ? Math.max(1, Math.round((to - from) / DAY_MS)) : 0,
+      trades: all.length,
+      wins: wins.length,
+      losses: losses.length,
+      win_rate: all.length ? round((wins.length / all.length) * 100, 1) : 0,
+      gross_pnl: round(all.reduce((s, t) => s + t.pnl, 0), 2),
+      fees: round(feesTotal, 2),
+      net_pnl: round(netTotal, 2),
+      net_pnl_pct: round((netTotal / startBalance) * 100, 2),
+      max_drawdown_pct: round(maxDrawdown, 2),
+      avg_bars: Math.round(avg(all.map((t) => t.bars))),
+      avg_win_pct: round(avg(wins.map((t) => t.pnl_pct)), 2),
+      avg_loss_pct: round(avg(losses.map((t) => t.pnl_pct)), 2),
+      profit_factor: grossLoss > 0 ? round(grossWin / grossLoss, 2) : null,
+      blocked_by_4h: reports.reduce((s, r) => s + r.stats.blocked_by_4h, 0),
+      setups: reports.reduce((s, r) => s + r.stats.setups, 0),
+    },
+    equity_curve: curve,
+  };
+}
+
+/** Bars needed to cover `days` on 1h, with warm-up on top. */
+export function barsForDays(days: number): number {
+  return Math.ceil((days * DAY_MS) / timeframeMs(ENTRY_TIMEFRAME)) + 120;
+}

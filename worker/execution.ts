@@ -1,0 +1,273 @@
+import { logEvent } from "./db";
+import { fetchPrice, marketBuyQuote, marketSellBase } from "./exchanges";
+import { protectiveLevels } from "./exits";
+import { notify, sellMessage } from "./notify";
+import type { Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
+
+interface BotRef {
+  id: number;
+  name: string;
+}
+
+/**
+ * Find the buy that opened the position being sold.
+ * Primary source: positions.entry_trade_id. Fallback (legacy rows): the latest
+ * buy on the same account+symbol that is not yet claimed by another sell.
+ */
+export async function resolveEntryTrade(
+  env: Env,
+  accountId: number,
+  symbol: string,
+  positionId?: number,
+): Promise<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string } | null> {
+  if (positionId) {
+    const linked = await env.DB.prepare(
+      `SELECT t.id, t.fee, t.price, t.amount, t.cost, t.created_at
+       FROM positions p JOIN trades t ON t.id = p.entry_trade_id
+       WHERE p.id = ? AND t.side = 'buy'`,
+    )
+      .bind(positionId)
+      .first<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string }>();
+    if (linked) return { ...linked, fee: Number(linked.fee || 0) };
+  }
+  const fallback = await env.DB.prepare(
+    `SELECT b.id, b.fee, b.price, b.amount, b.cost, b.created_at
+     FROM trades b
+     WHERE b.side = 'buy' AND b.exchange_account_id = ? AND b.symbol = ?
+       AND NOT EXISTS (SELECT 1 FROM trades s WHERE s.entry_trade_id = b.id)
+     ORDER BY b.created_at DESC, b.id DESC
+     LIMIT 1`,
+  )
+    .bind(accountId, symbol)
+    .first<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string }>();
+  return fallback ? { ...fallback, fee: Number(fallback.fee || 0) } : null;
+}
+
+export async function executeBuy(
+  env: Env,
+  bot: BotRef,
+  account: ExchangeAccount,
+  config: StrategyConfig,
+  signal: TradeSignal,
+  quoteAmount: number,
+  dryRun: boolean,
+  signalId: number | null = null,
+): Promise<{ tradeId: number; price: number; amount: number; addedToPosition: boolean }> {
+  const symbol = signal.symbol;
+  let price = signal.entry;
+  let amount = quoteAmount / price;
+  let cost = quoteAmount;
+  let fee = 0;
+  let orderId = `dry-${crypto.randomUUID().slice(0, 8)}`;
+
+  // A position is never opened without protection. The signal already carries
+  // ATR-based levels; if they are missing or invalid we derive them from the
+  // strategy's percentages right here. AdaptiveTrend positions have no fixed
+  // target by design: the trailing stop is their protection, so only the stop
+  // is required.
+  const adaptive = config.kind === "adaptive";
+  const stopLoss = Number(signal.stop_loss);
+  const takeProfit = Number(signal.take_profit);
+  const stopOk = stopLoss > 0 && stopLoss < price;
+  const targetOk = takeProfit > price;
+  if (!stopOk || (!adaptive && !targetOk)) {
+    const levels = await protectiveLevels([], config, price, {}, env);
+    signal = {
+      ...signal,
+      stop_loss: stopOk ? signal.stop_loss : levels.stop_loss,
+      take_profit: adaptive ? null : targetOk ? signal.take_profit : levels.take_profit,
+    };
+  }
+
+  if (!dryRun) {
+    const order = await marketBuyQuote(account, env, symbol, quoteAmount);
+    price = order.price || price;
+    amount = order.amount || amount;
+    cost = order.cost || quoteAmount;
+    fee = order.fee || 0;
+    orderId = order.id;
+  }
+
+  const result = await env.DB.prepare(
+    `INSERT INTO trades (bot_id, exchange_account_id, symbol, side, amount, price, status, exchange, order_id, cost, fee, mode, reason, stop_loss, take_profit, signal_id)
+     VALUES (?, ?, ?, 'buy', ?, ?, 'filled', ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  )
+    .bind(
+      bot.id,
+      account.id,
+      symbol,
+      amount,
+      price,
+      account.exchange,
+      orderId,
+      cost,
+      fee,
+      dryRun ? "dry" : "live",
+      signal.reason.slice(0, 500),
+      signal.stop_loss,
+      signal.take_profit,
+      signalId,
+    )
+    .first<{ id: number }>();
+
+  const entryTradeId = result?.id ?? null;
+  const trailing = adaptive && Number(signal.trailing_stop) > 0 ? Number(signal.trailing_stop) : null;
+  const sizeFactor = adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1;
+
+  const existing = await env.DB.prepare(
+    "SELECT id, amount, avg_price, entry_trade_id, stop_loss, take_profit, trailing_stop FROM positions WHERE exchange_account_id = ? AND symbol = ?",
+  )
+    .bind(account.id, symbol)
+    .first<{ id: number; amount: number; avg_price: number; entry_trade_id: number | null; stop_loss: number | null; take_profit: number | null; trailing_stop: number | null }>();
+
+  if (existing && existing.amount > 0) {
+    // Adding to a position: average the price, keep the TIGHTER stop and the
+    // ORIGINAL target so the protection never loosens on a re-entry. The
+    // trailing stop only ever rises, so the higher of the two wins.
+    const newAmount = existing.amount + amount;
+    const avg = (existing.amount * existing.avg_price + amount * price) / newAmount;
+    const prevStop = Number(existing.stop_loss);
+    const prevTarget = Number(existing.take_profit);
+    const prevTrail = Number(existing.trailing_stop);
+    const nextStop = prevStop > 0 ? Math.max(prevStop, Number(signal.stop_loss)) : signal.stop_loss;
+    const nextTarget = adaptive ? null : prevTarget > 0 ? Math.min(prevTarget, Number(signal.take_profit)) : signal.take_profit;
+    const nextTrail = trailing !== null ? (prevTrail > 0 ? Math.max(prevTrail, trailing) : trailing) : existing.trailing_stop;
+    await env.DB.prepare(
+      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, existing.id)
+      .run();
+  } else if (existing) {
+    await env.DB.prepare(
+      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_trade_id = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+      .bind(amount, price, signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId, existing.id)
+      .run();
+  } else {
+    await env.DB.prepare(
+      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, entry_trade_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+    )
+      .bind(bot.id, account.id, symbol, amount, price, signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId)
+      .run();
+  }
+
+  await logEvent(
+    env,
+    "info",
+    `BUY ${symbol} ${amount.toFixed(6)} @ ${price} (${dryRun ? "dry" : "live"})`,
+    bot.id,
+  );
+
+  return { tradeId: result?.id ?? 0, price, amount, addedToPosition: Boolean(existing && existing.amount > 0) };
+}
+
+export async function executeSell(
+  env: Env,
+  bot: BotRef,
+  account: ExchangeAccount,
+  position: { id: number; symbol: string; amount: number; avg_price: number; opened_at?: string | null },
+  reason: string,
+  dryRun: boolean,
+  /** Fill price decided by the exit logic (stop/target level). Falls back to the live price. */
+  fillPrice?: number,
+  /** Override for trades.bot_id (manual positions have no bot → null). */
+  botIdOverride?: number | null,
+  /** Partial exit ratio (0-1) for double exit functionality */
+  partialExitRatio?: number,
+): Promise<{ tradeId: number; price: number; pnl: number; netPnl: number }> {
+  const symbol = position.symbol;
+  let price = fillPrice && fillPrice > 0 ? fillPrice : await fetchPrice(account.exchange, symbol);
+  
+  // Calculate amount to sell
+  let amount = position.amount;
+  if (partialExitRatio && partialExitRatio > 0 && partialExitRatio < 1) {
+    // Partial exit - sell only a portion of the position
+    amount = position.amount * partialExitRatio;
+  }
+  
+  let fee = 0;
+  let orderId = `dry-${crypto.randomUUID().slice(0, 8)}`;
+
+  if (!dryRun) {
+    const order = await marketSellBase(account, env, symbol, amount);
+    price = order.price || price;
+    amount = order.amount || amount;
+    fee = order.fee || 0;
+    orderId = order.id;
+  }
+
+  const entry = await resolveEntryTrade(env, account.id, symbol, position.id);
+  const entryFee = entry?.fee ?? 0;
+  const grossPnl = (price - position.avg_price) * amount;
+  const pnl = grossPnl - fee;
+  const netPnl = pnl - entryFee;
+  const result = await env.DB.prepare(
+    `INSERT INTO trades (bot_id, exchange_account_id, symbol, side, amount, price, status, exchange, order_id, cost, fee, mode, reason, pnl, entry_trade_id, entry_fee, net_pnl, closed_at)
+     VALUES (?, ?, ?, 'sell', ?, ?, 'filled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) RETURNING id`,
+  )
+    .bind(
+      botIdOverride === undefined ? bot.id : botIdOverride,
+      account.id,
+      symbol,
+      amount,
+      price,
+      account.exchange,
+      orderId,
+      amount * price,
+      fee,
+      dryRun ? "dry" : "live",
+      reason.slice(0, 500),
+      pnl,
+      entry?.id ?? null,
+      entryFee,
+      netPnl,
+    )
+    .first<{ id: number }>();
+
+  // Update position amount - close completely if full exit, or reduce if partial exit
+  const remainingAmount = position.amount - amount;
+  if (remainingAmount > 0) {
+    // Partial exit - update the position with remaining amount
+    await env.DB.prepare(
+      "UPDATE positions SET amount = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+      .bind(remainingAmount, position.id)
+      .run();
+  } else {
+    // Full exit - close the position
+    await env.DB.prepare(
+      "UPDATE positions SET amount = 0, status = 'closed', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+      .bind(position.id)
+      .run();
+  }
+
+  await logEvent(
+    env,
+    pnl >= 0 ? "info" : "warning",
+    `SELL ${symbol} ${amount.toFixed(6)} @ ${price} PnL ${pnl.toFixed(2)} (${dryRun ? "dry" : "live"})`,
+    bot.id || null,
+  );
+  await notify(
+    env,
+    "sell",
+    sellMessage({
+      botName: bot.name,
+      symbol,
+      amount,
+      entryPrice: position.avg_price,
+      exitPrice: price,
+      grossPnl,
+      fees: fee + entryFee,
+      netPnl,
+      reason,
+      dryRun,
+      tradeId: result?.id ?? 0,
+      openedAt: position.opened_at ?? null,
+      manual: !bot.id,
+    }),
+    bot.id || null,
+  );
+
+  return { tradeId: result?.id ?? 0, price, pnl, netPnl };
+}

@@ -1,0 +1,37 @@
+[project]
+name = "spot-trader"
+version = "0.1.0"
+description = "Spot-only crypto trading platform: signal bot, copy trading and AI strategy engine"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.34.0",
+    "pydantic>=2.10.0",
+    "pydantic-settings>=2.7.0",
+    "sqlalchemy>=2.0.36",
+    "aiosqlite>=0.20.0",
+    "asyncpg>=0.30.0",
+    "ccxt>=4.4.0",
+    "pandas>=2.2.0",
+    "numpy>=2.1.0",
+    "httpx>=0.28.0",
+    "apscheduler>=3.11.0",
+    "cryptography>=44.0.0",
+    "openai>=1.59.0",
+    "aiogram>=3.17.0",
+    "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.3.0",
+    "pytest-asyncio>=0.25.0",
+]
+
+[build-system]
+requires = ["setuptools>=75.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["app*"]

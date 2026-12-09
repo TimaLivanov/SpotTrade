@@ -1,0 +1,18 @@
+name = "spot-trader"
+main = "worker/index.ts"
+compatibility_date = "2024-11-26"
+
+[vars]
+DRY_RUN = "false"
+ALLOWED_EXCHANGES = "binance,bybit,okx"
+GROQ_MODEL = "openai/gpt-oss-120b"
+TELEGRAM_BOT_TOKEN = "9086104170:AAERiTjjqHODz4F-6Ci_byaRaAuROGbau1I"
+TELEGRAM_WEBHOOK_SECRET = "84qnelks8rvvqHxabkZFu9qwSTmTFJEg"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "spot-trader-db"
+database_id = "f6f9fd25-fb24-4fae-a9b8-5a73a322b856"
+
+[triggers]
+crons = ["*/1 * * * *"]

@@ -1,0 +1,799 @@
+import { groqChat } from "./ai";
+import { logEvent } from "./db";
+import { buildReviewContext, loadClosedTrade } from "./review";
+import { DEFAULT_CONFIG, type Env, type StrategyConfig } from "./types";
+
+/**
+ * Strategy memory.
+ *
+ *  - Lessons: short rules the AI distilled from the bot's last losing trades.
+ *    Active lessons are injected into the entry AI filter (`aiConfirmSignal`),
+ *    so the bot stops repeating the same mistake. Nothing becomes active
+ *    without the user's click.
+ *  - Suggestions: concrete parameter changes ("stop 2 % → 3.5 %") that the user
+ *    applies or rejects. Only whitelisted numeric parameters can be touched.
+ *  - Versions: every save of a strategy is snapshotted, so any change can be
+ *    rolled back in one click.
+ */
+
+// ---------------------------------------------------------------------------
+// Types
+// ---------------------------------------------------------------------------
+
+export type LessonStatus = "proposed" | "active" | "disabled";
+export type LessonSource = "ai_review" | "manual";
+
+export interface LessonRow {
+  id: number;
+  strategy_id: number | null;
+  bot_id: number | null;
+  text: string;
+  source: LessonSource;
+  status: LessonStatus;
+  evidence: { trade_ids: number[]; note?: string } | null;
+  analysis_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface SuggestionChange {
+  path: string;
+  label: string;
+  from: number;
+  to: number;
+  reason: string;
+  trade_ids: number[];
+  /** Set by the optimizer for on/off parameters (from/to are 0/1). */
+  boolean?: boolean;
+}
+
+export interface SuggestionRow {
+  id: number;
+  strategy_id: number | null;
+  bot_id: number | null;
+  analysis_id: number | null;
+  changes: SuggestionChange[];
+  status: "proposed" | "applied" | "rejected" | "superseded";
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export type VersionSource = "create" | "manual" | "ai_suggestion" | "optimizer" | "rollback" | "reset" | "clone";
+
+export interface VersionRow {
+  id: number;
+  strategy_id: number;
+  name: string | null;
+  source: VersionSource;
+  note: string | null;
+  created_at: string;
+  changes: Array<{ path: string; label: string; from: unknown; to: unknown }>;
+}
+
+export interface BotAnalysis {
+  id: number;
+  bot_id: number;
+  strategy_id: number | null;
+  summary: string | null;
+  verdict: string | null;
+  stats: BotStats | null;
+  trades_analyzed: number[];
+  patterns: Array<{ pattern: string; trade_ids: number[]; severity: string }>;
+  model: string | null;
+  created_at: string;
+}
+
+export interface BotStats {
+  closed: number;
+  wins: number;
+  losses: number;
+  win_rate_pct: number | null;
+  net_total: number;
+  avg_win: number | null;
+  avg_loss: number | null;
+  avg_duration_min: number | null;
+  exit_reasons: Record<string, number>;
+  symbols: Record<string, { trades: number; net: number }>;
+}
+
+// ---------------------------------------------------------------------------
+// Tunable parameters: the ONLY things a suggestion may change.
+// ---------------------------------------------------------------------------
+
+interface TunableSpec {
+  label: string;
+  min: number;
+  max: number;
+  integer?: boolean;
+  /** On/off switch, carried as 0/1 in suggestions and stored as a boolean. */
+  boolean?: boolean;
+}
+
+export const TUNABLE: Record<string, TunableSpec> = {
+  "indicators.ema.fast": { label: "Быстрая EMA", min: 3, max: 50, integer: true },
+  "indicators.ema.slow": { label: "Медленная EMA", min: 10, max: 200, integer: true },
+  "indicators.rsi.period": { label: "Период RSI", min: 5, max: 30, integer: true },
+  "indicators.rsi.buyMin": { label: "RSI: нижняя граница входа", min: 20, max: 60 },
+  "indicators.rsi.buyMax": { label: "RSI: верхняя граница входа", min: 50, max: 90 },
+  "indicators.rsi.exitAbove": { label: "RSI: выход выше", min: 60, max: 95 },
+  "indicators.macd.fast": { label: "MACD быстрый", min: 3, max: 30, integer: true },
+  "indicators.macd.slow": { label: "MACD медленный", min: 10, max: 60, integer: true },
+  "indicators.macd.signal": { label: "MACD сигнальный", min: 3, max: 20, integer: true },
+  "indicators.bb.period": { label: "Период Боллинджера", min: 10, max: 50, integer: true },
+  "indicators.bb.stdDev": { label: "Боллинджер σ", min: 1, max: 3.5 },
+  "indicators.volume.minRatio": { label: "Объём × среднего", min: 1, max: 5 },
+  "indicators.volume.spikeThreshold": { label: "Порог всплеска объёма", min: 1.5, max: 10 },
+  "indicators.trend.threshold": { label: "Порог тренда", min: 0.005, max: 0.1 },
+  "indicators.atr.period": { label: "Период ATR", min: 5, max: 30, integer: true },
+  "indicators.atr.slMult": { label: "Стоп = ATR ×", min: 0.5, max: 5 },
+  "indicators.atr.tpMult": { label: "Тейк = ATR ×", min: 0.5, max: 8 },
+  "indicators.atr.breakoutThreshold": { label: "Порог пробоя ATR", min: 0.5, max: 6 },
+  "entry.minScore": { label: "Мин. совпадение условий", min: 0, max: 1 },
+  "entry.requireAll": { label: "Требовать все условия", min: 0, max: 1, boolean: true },
+  "exit.takeProfitPct": { label: "Тейк-профит, %", min: 0, max: 30 },
+  "exit.stopLossPct": { label: "Стоп-лосс, %", min: 0, max: 15 },
+  "exit.emaCrossDown": { label: "Выход по кроссу EMA вниз", min: 0, max: 1, boolean: true },
+  "risk.riskPerTradePct": { label: "Риск на сделку, %", min: 0.1, max: 5 },
+  "risk.maxPositionQuotePct": { label: "Макс. размер позиции, %", min: 1, max: 100 },
+  "risk.maxOpenTrades": { label: "Макс. открытых позиций на бота", min: 1, max: 20, integer: true },
+  "risk.minConfidence": { label: "Мин. уверенность сигнала", min: 0.3, max: 0.9 },
+  "risk.dailyLossLimitPct": { label: "Дневной лимит убытка, %", min: 1, max: 30 },
+  "ai.minConfidence": { label: "Мин. уверенность ИИ", min: 0.3, max: 0.9 },
+  // AdaptiveTrend (arXiv 2602.11708)
+  "indicators.adaptive.lookback": { label: "Момент: окно, 4h баров", min: 6, max: 60, integer: true },
+  "indicators.adaptive.entryThreshold": { label: "Момент: порог входа, %", min: -5, max: 15 },
+  "indicators.adaptive.atrMult": { label: "Трейлинг: ATR ×", min: 1.5, max: 5 },
+  "indicators.adaptive.atrPeriod": { label: "ATR 4h: период", min: 5, max: 30, integer: true },
+  "indicators.adaptive.initialStopMult": { label: "Жёсткий стоп: ATR × (0 = выкл)", min: 0, max: 6 },
+  "indicators.adaptive.rsDays": { label: "Отн. сила: окно, дней (0 = выкл)", min: 0, max: 90, integer: true },
+  "indicators.adaptive.rsMin": { label: "Отн. сила: мин. × к BTC", min: 0.7, max: 1.5 },
+  "indicators.adaptive.regimeDays": { label: "Режим BTC: окно, дней (0 = выкл)", min: 0, max: 120, integer: true },
+  "indicators.adaptive.regimeBullPct": { label: "Режим BTC: бык от, %", min: 5, max: 40 },
+  "indicators.adaptive.regimeBearPct": { label: "Режим BTC: медведь от, %", min: 5, max: 40 },
+  "indicators.adaptive.bearSizeFactor": { label: "Размер в медвежьем режиме ×", min: 0, max: 1 },
+  "indicators.adaptive.coinMomentumDays": { label: "Момент монеты: окно, дней (0 = выкл)", min: 0, max: 30, integer: true },
+  "indicators.adaptive.momentumExit": { label: "Выход по моменту ниже, % (0 = выкл)", min: -20, max: 5 },
+};
+
+export function tunableList(config: StrategyConfig): Array<{ path: string; label: string; value: number; min: number; max: number }> {
+  return Object.entries(TUNABLE).map(([path, spec]) => ({
+    path,
+    label: spec.label,
+    value: Number(getPath(config, path)),
+    min: spec.min,
+    max: spec.max,
+  }));
+}
+
+function getPath(obj: unknown, path: string): unknown {
+  return path.split(".").reduce<unknown>((acc, key) => {
+    if (acc && typeof acc === "object") return (acc as Record<string, unknown>)[key];
+    return undefined;
+  }, obj);
+}
+
+function setPath<T>(obj: T, path: string, value: unknown): T {
+  const keys = path.split(".");
+  const clone: any = structuredClone(obj);
+  let cursor = clone;
+  for (let i = 0; i < keys.length - 1; i += 1) {
+    if (typeof cursor[keys[i]] !== "object" || cursor[keys[i]] === null) cursor[keys[i]] = {};
+    cursor = cursor[keys[i]];
+  }
+  cursor[keys[keys.length - 1]] = value;
+  return clone;
+}
+
+/** Flatten a config to path → primitive (arrays and objects are skipped). */
+export function flattenConfig(obj: unknown, prefix = "", out: Record<string, unknown> = {}): Record<string, unknown> {
+  if (!obj || typeof obj !== "object") return out;
+  for (const [key, value] of Object.entries(obj as Record<string, unknown>)) {
+    const path = prefix ? `${prefix}.${key}` : key;
+    if (value && typeof value === "object") {
+      if (!Array.isArray(value)) flattenConfig(value, path, out);
+      continue;
+    }
+    out[path] = value;
+  }
+  return out;
+}
+
+export function labelFor(path: string): string {
+  return TUNABLE[path]?.label ?? path;
+}
+
+export function diffConfigs(before: unknown, after: unknown): VersionRow["changes"] {
+  const a = flattenConfig(before);
+  const b = flattenConfig(after);
+  const changes: VersionRow["changes"] = [];
+  for (const path of new Set([...Object.keys(a), ...Object.keys(b)])) {
+    if (a[path] === b[path]) continue;
+    changes.push({ path, label: labelFor(path), from: a[path], to: b[path] });
+  }
+  return changes.sort((x, y) => x.path.localeCompare(y.path));
+}
+
+function normalizeNumber(spec: TunableSpec, value: unknown): number | null {
+  const n = Number(value);
+  if (!Number.isFinite(n)) return null;
+  const clamped = Math.min(spec.max, Math.max(spec.min, n));
+  if (spec.boolean) return clamped >= 0.5 ? 1 : 0;
+  return spec.integer ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
+}
+
+/** The stored value for a tunable: booleans come back as true/false, numbers as numbers. */
+export function tunableValue(path: string, value: number): number | boolean {
+  return TUNABLE[path]?.boolean ? value >= 0.5 : value;
+}
+
+// ---------------------------------------------------------------------------
+// Lessons
+// ---------------------------------------------------------------------------
+
+function parseJson<T>(text: unknown, fallback: T): T {
+  if (typeof text !== "string" || !text) return fallback;
+  try {
+    return JSON.parse(text) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function rowToLesson(row: any): LessonRow {
+  return {
+    id: row.id,
+    strategy_id: row.strategy_id ?? null,
+    bot_id: row.bot_id ?? null,
+    text: row.text,
+    source: row.source === "manual" ? "manual" : "ai_review",
+    status: ["proposed", "active", "disabled"].includes(row.status) ? row.status : "proposed",
+    evidence: parseJson(row.evidence, null as LessonRow["evidence"]),
+    analysis_id: row.analysis_id ?? null,
+    created_at: row.created_at,
+    updated_at: row.updated_at,
+  };
+}
+
+export interface LessonOwner {
+  strategyId: number | null;
+  botId: number | null;
+}
+
+function ownerClause(owner: LessonOwner): { sql: string; binds: unknown[] } {
+  if (owner.strategyId !== null) return { sql: "strategy_id = ?", binds: [owner.strategyId] };
+  if (owner.botId !== null) return { sql: "strategy_id IS NULL AND bot_id = ?", binds: [owner.botId] };
+  throw new Error("Урок должен быть привязан к стратегии или боту");
+}
+
+export async function listLessons(env: Env, owner: LessonOwner): Promise<LessonRow[]> {
+  const clause = ownerClause(owner);
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM strategy_lessons WHERE ${clause.sql} ORDER BY CASE status WHEN 'active' THEN 0 WHEN 'proposed' THEN 1 ELSE 2 END, id DESC`,
+  )
+    .bind(...clause.binds)
+    .all<any>();
+  return results.map(rowToLesson);
+}
+
+/** Active lesson texts for the entry AI filter (strategy first, then the bot's own). */
+export async function activeLessonTexts(env: Env, owner: LessonOwner, limit = 12): Promise<string[]> {
+  const rows = await env.DB.prepare(
+    `SELECT text FROM strategy_lessons
+     WHERE status = 'active' AND ((? IS NOT NULL AND strategy_id = ?) OR (? IS NOT NULL AND strategy_id IS NULL AND bot_id = ?))
+     ORDER BY id DESC LIMIT ?`,
+  )
+    .bind(owner.strategyId, owner.strategyId, owner.botId, owner.botId, limit)
+    .all<{ text: string }>();
+  return rows.results.map((r) => r.text);
+}
+
+export async function addLesson(
+  env: Env,
+  owner: LessonOwner,
+  text: string,
+  options: { source?: LessonSource; status?: LessonStatus; evidence?: LessonRow["evidence"]; analysisId?: number | null } = {},
+): Promise<LessonRow> {
+  const clean = text.trim().replace(/\s+/g, " ").slice(0, 240);
+  if (clean.length < 8) throw new Error("Урок слишком короткий");
+  const row = await env.DB.prepare(
+    `INSERT INTO strategy_lessons (strategy_id, bot_id, text, source, status, evidence, analysis_id)
+     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+  )
+    .bind(
+      owner.strategyId,
+      owner.strategyId !== null ? null : owner.botId,
+      clean,
+      options.source ?? "manual",
+      options.status ?? "active",
+      options.evidence ? JSON.stringify(options.evidence) : null,
+      options.analysisId ?? null,
+    )
+    .first<any>();
+  return rowToLesson(row);
+}
+
+export async function updateLesson(
+  env: Env,
+  id: number,
+  patch: { status?: LessonStatus; text?: string },
+): Promise<LessonRow | null> {
+  const current = await env.DB.prepare("SELECT * FROM strategy_lessons WHERE id = ?").bind(id).first<any>();
+  if (!current) return null;
+  const status = patch.status && ["proposed", "active", "disabled"].includes(patch.status) ? patch.status : current.status;
+  const text = patch.text !== undefined ? patch.text.trim().replace(/\s+/g, " ").slice(0, 240) : current.text;
+  const row = await env.DB.prepare(
+    "UPDATE strategy_lessons SET status = ?, text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+  )
+    .bind(status, text, id)
+    .first<any>();
+  return row ? rowToLesson(row) : null;
+}
+
+export async function deleteLesson(env: Env, id: number): Promise<boolean> {
+  const result = await env.DB.prepare("DELETE FROM strategy_lessons WHERE id = ?").bind(id).run();
+  return (result.meta?.changes ?? 0) > 0;
+}
+
+// ---------------------------------------------------------------------------
+// Suggestions
+// ---------------------------------------------------------------------------
+
+function rowToSuggestion(row: any): SuggestionRow {
+  return {
+    id: row.id,
+    strategy_id: row.strategy_id ?? null,
+    bot_id: row.bot_id ?? null,
+    analysis_id: row.analysis_id ?? null,
+    changes: parseJson<SuggestionChange[]>(row.changes, []),
+    status: row.status,
+    created_at: row.created_at,
+    resolved_at: row.resolved_at ?? null,
+  };
+}
+
+export async function listSuggestions(env: Env, owner: LessonOwner, limit = 10): Promise<SuggestionRow[]> {
+  const clause = ownerClause(owner);
+  const { results } = await env.DB.prepare(
+    `SELECT * FROM strategy_suggestions WHERE ${clause.sql} ORDER BY id DESC LIMIT ?`,
+  )
+    .bind(...clause.binds, limit)
+    .all<any>();
+  return results.map(rowToSuggestion);
+}
+
+/** Validate raw model output against the whitelist and the current config. */
+export function validateChanges(config: StrategyConfig, raw: unknown): SuggestionChange[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SuggestionChange[] = [];
+  const seen = new Set<string>();
+  for (const item of raw) {
+    if (!item || typeof item !== "object") continue;
+    const path = String((item as any).path || "").trim();
+    const spec = TUNABLE[path];
+    if (!spec || seen.has(path)) continue;
+    const current = Number(getPath(config, path));
+    if (!Number.isFinite(current)) continue;
+    const to = normalizeNumber(spec, (item as any).to);
+    if (to === null || Math.abs(to - current) < 1e-9) continue;
+    seen.add(path);
+    out.push({
+      path,
+      label: spec.label,
+      from: current,
+      to,
+      reason: String((item as any).reason || "").trim().slice(0, 300),
+      trade_ids: Array.isArray((item as any).trade_ids)
+        ? (item as any).trade_ids.map(Number).filter((n: number) => Number.isInteger(n)).slice(0, 10)
+        : [],
+    });
+  }
+  return out.slice(0, 6);
+}
+
+export function applyChanges(config: StrategyConfig, changes: SuggestionChange[]): StrategyConfig {
+  let next = config;
+  for (const change of changes) {
+    const spec = TUNABLE[change.path];
+    if (!spec) continue;
+    const to = normalizeNumber(spec, change.to);
+    if (to === null) continue;
+    next = setPath(next, change.path, tunableValue(change.path, to));
+  }
+  return next;
+}
+
+export async function createSuggestion(
+  env: Env,
+  owner: LessonOwner,
+  changes: SuggestionChange[],
+  analysisId: number | null,
+): Promise<SuggestionRow | null> {
+  if (!changes.length) return null;
+  const clause = ownerClause(owner);
+  // Only one open proposal per strategy/bot: older ones are superseded.
+  await env.DB.prepare(
+    `UPDATE strategy_suggestions SET status = 'superseded', resolved_at = CURRENT_TIMESTAMP WHERE ${clause.sql} AND status = 'proposed'`,
+  )
+    .bind(...clause.binds)
+    .run();
+  const row = await env.DB.prepare(
+    `INSERT INTO strategy_suggestions (strategy_id, bot_id, analysis_id, changes, status) VALUES (?, ?, ?, ?, 'proposed') RETURNING *`,
+  )
+    .bind(owner.strategyId, owner.strategyId !== null ? null : owner.botId, analysisId, JSON.stringify(changes))
+    .first<any>();
+  return row ? rowToSuggestion(row) : null;
+}
+
+export async function setSuggestionStatus(env: Env, id: number, status: "rejected" | "superseded"): Promise<SuggestionRow | null> {
+  const row = await env.DB.prepare(
+    "UPDATE strategy_suggestions SET status = ?, resolved_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'proposed' RETURNING *",
+  )
+    .bind(status, id)
+    .first<any>();
+  return row ? rowToSuggestion(row) : null;
+}
+
+// ---------------------------------------------------------------------------
+// Versions
+// ---------------------------------------------------------------------------
+
+function rowToVersion(row: any, previousParams: unknown): VersionRow {
+  const params = parseJson<StrategyConfig>(row.params, DEFAULT_CONFIG);
+  return {
+    id: row.id,
+    strategy_id: row.strategy_id,
+    name: row.name ?? null,
+    source: row.source,
+    note: row.note ?? null,
+    created_at: row.created_at,
+    changes: previousParams === undefined ? [] : diffConfigs(previousParams, params),
+  };
+}
+
+/** Snapshot the current params of a strategy as a new version row. */
+export async function recordVersion(
+  env: Env,
+  strategyId: number,
+  params: StrategyConfig,
+  source: VersionSource,
+  note?: string | null,
+  name?: string | null,
+): Promise<void> {
+  await env.DB.prepare(
+    "INSERT INTO strategy_versions (strategy_id, params, name, source, note) VALUES (?, ?, ?, ?, ?)",
+  )
+    .bind(strategyId, JSON.stringify(params), name ?? null, source, note ? note.slice(0, 300) : null)
+    .run();
+}
+
+/** Make sure the history has a starting point (strategies created before v4 have none). */
+export async function ensureBaselineVersion(env: Env, strategyId: number, params: StrategyConfig, name?: string | null): Promise<void> {
+  const existing = await env.DB.prepare("SELECT id FROM strategy_versions WHERE strategy_id = ? LIMIT 1")
+    .bind(strategyId)
+    .first<{ id: number }>();
+  if (existing) return;
+  await recordVersion(env, strategyId, params, "create", "Исходное состояние (сохранено автоматически)", name);
+}
+
+export async function listVersions(env: Env, strategyId: number): Promise<VersionRow[]> {
+  const { results } = await env.DB.prepare(
+    "SELECT id, strategy_id, params, name, source, note, created_at FROM strategy_versions WHERE strategy_id = ? ORDER BY id DESC LIMIT 50",
+  )
+    .bind(strategyId)
+    .all<any>();
+  // Rows come newest-first; the "previous" state of row i is row i+1.
+  return results.map((row, index) => {
+    const older = results[index + 1];
+    return rowToVersion(row, older ? parseJson<StrategyConfig>(older.params, DEFAULT_CONFIG) : undefined);
+  });
+}
+
+export async function getVersionParams(env: Env, strategyId: number, versionId: number): Promise<StrategyConfig | null> {
+  const row = await env.DB.prepare("SELECT params FROM strategy_versions WHERE id = ? AND strategy_id = ?")
+    .bind(versionId, strategyId)
+    .first<{ params: string }>();
+  return row ? parseJson<StrategyConfig>(row.params, DEFAULT_CONFIG) : null;
+}
+
+export function describeChanges(changes: Array<{ label: string; from: unknown; to: unknown }>, max = 4): string {
+  if (!changes.length) return "без изменений параметров";
+  const parts = changes.slice(0, max).map((c) => `${c.label}: ${fmt(c.from)} → ${fmt(c.to)}`);
+  const tail = changes.length > max ? ` (+${changes.length - max})` : "";
+  return parts.join("; ") + tail;
+}
+
+function fmt(value: unknown): string {
+  if (typeof value === "boolean") return value ? "да" : "нет";
+  if (value === null || value === undefined) return "—";
+  return String(value);
+}
+
+// ---------------------------------------------------------------------------
+// Bot analysis: last N losing trades → patterns, lessons, suggestions
+// ---------------------------------------------------------------------------
+
+interface LosingTrade {
+  id: number;
+  symbol: string;
+  net: number;
+  closed_at: string;
+}
+
+export async function botStats(env: Env, botId: number): Promise<{ stats: BotStats; losers: LosingTrade[] }> {
+  const { results } = await env.DB.prepare(
+    `SELECT s.id, s.symbol, s.reason, s.created_at, s.closed_at, s.amount, s.price,
+            COALESCE(s.net_pnl, s.pnl, 0) AS net, eb.created_at AS opened_at
+     FROM trades s
+     LEFT JOIN trades eb ON eb.id = s.entry_trade_id
+     WHERE s.side = 'sell' AND COALESCE(eb.bot_id, s.bot_id) = ?
+     ORDER BY s.id DESC LIMIT 300`,
+  )
+    .bind(botId)
+    .all<any>();
+  const stats: BotStats = {
+    closed: results.length,
+    wins: 0,
+    losses: 0,
+    win_rate_pct: null,
+    net_total: 0,
+    avg_win: null,
+    avg_loss: null,
+    avg_duration_min: null,
+    exit_reasons: {},
+    symbols: {},
+  };
+  const losers: LosingTrade[] = [];
+  let winSum = 0;
+  let lossSum = 0;
+  let durationSum = 0;
+  let durationCount = 0;
+  for (const row of results) {
+    const net = Number(row.net) || 0;
+    stats.net_total += net;
+    if (net >= 0) {
+      stats.wins += 1;
+      winSum += net;
+    } else {
+      stats.losses += 1;
+      lossSum += net;
+      losers.push({ id: row.id, symbol: row.symbol, net, closed_at: row.closed_at || row.created_at });
+    }
+    const reasonKey = String(row.reason || "—").replace(/\s*[-\d.,]+\s*$/, "").trim().slice(0, 40) || "—";
+    stats.exit_reasons[reasonKey] = (stats.exit_reasons[reasonKey] || 0) + 1;
+    const sym = (stats.symbols[row.symbol] ||= { trades: 0, net: 0 });
+    sym.trades += 1;
+    sym.net += net;
+    const opened = row.opened_at ? Date.parse(String(row.opened_at).replace(" ", "T") + "Z") : NaN;
+    const closed = Date.parse(String(row.closed_at || row.created_at).replace(" ", "T") + "Z");
+    if (Number.isFinite(opened) && Number.isFinite(closed) && closed >= opened) {
+      durationSum += (closed - opened) / 60000;
+      durationCount += 1;
+    }
+  }
+  stats.net_total = Math.round(stats.net_total * 10000) / 10000;
+  stats.win_rate_pct = stats.closed ? Math.round((stats.wins / stats.closed) * 100) : null;
+  stats.avg_win = stats.wins ? Math.round((winSum / stats.wins) * 10000) / 10000 : null;
+  stats.avg_loss = stats.losses ? Math.round((lossSum / stats.losses) * 10000) / 10000 : null;
+  stats.avg_duration_min = durationCount ? Math.round(durationSum / durationCount) : null;
+  for (const sym of Object.values(stats.symbols)) sym.net = Math.round(sym.net * 10000) / 10000;
+  return { stats, losers };
+}
+
+const BOT_REVIEW_SYSTEM =
+  "Ты — наставник по спотовой алготрейдинговой стратегии (только спот: без плеча, маржи, фьючерсов и шортов). " +
+  "Тебе дают статистику бота и его последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, " +
+  "MFE/MAE, причина выхода, сигнал и вердикт ИИ при входе. " +
+  "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки (минимум в двух сделках) и превратить их в (1) уроки — короткие правила, которые " +
+  "ИИ-фильтр будет проверять перед каждым входом, и (2) предложения по изменению числовых параметров стратегии. " +
+  "Опирайся только на переданные числа; не выдумывай. Если повторяющейся ошибки нет — так и скажи, верни пустые списки. " +
+  "Уроки формулируй как проверяемое условие на языке данных, которые фильтр видит в сетапе (цена, EMA, RSI, MACD, полосы Боллинджера, " +
+  "ATR, объём, расстояние до стопа/тейка, score). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
+  "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов. " +
+  "Предложения — только из списка tunable_parameters (поле path), значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
+  "Не предлагай менять параметр, если данных мало. Максимум 4 предложения. " +
+  "Верни СТРОГО JSON:\n" +
+  "{\n" +
+  '  "verdict": "keep" | "tune" | "rework",\n' +
+  '  "summary": "итог на русском, 2-4 предложения",\n' +
+  '  "patterns": [{"pattern": "повторяющаяся ошибка с числами", "trade_ids": [..], "severity": "high"|"medium"|"low"}],\n' +
+  '  "lessons": [{"text": "правило", "trade_ids": [..]}],\n' +
+  '  "suggestions": [{"path": "exit.stopLossPct", "to": 3.5, "reason": "почему, с числами", "trade_ids": [..]}]\n' +
+  "}";
+
+export interface BotAnalysisResult {
+  analysis: BotAnalysis;
+  lessons: LessonRow[];
+  suggestion: SuggestionRow | null;
+  stats: BotStats;
+  losers: LosingTrade[];
+  trades_used: Array<{ id: number; symbol: string; net: number; closed_at: string; candles: number }>;
+  cached: boolean;
+}
+
+async function loadAnalysis(env: Env, id: number): Promise<BotAnalysis | null> {
+  const row = await env.DB.prepare("SELECT * FROM bot_analyses WHERE id = ?").bind(id).first<any>();
+  return row ? rowToAnalysis(row) : null;
+}
+
+function rowToAnalysis(row: any): BotAnalysis {
+  return {
+    id: row.id,
+    bot_id: row.bot_id,
+    strategy_id: row.strategy_id ?? null,
+    summary: row.summary ?? null,
+    verdict: row.verdict ?? null,
+    stats: parseJson(row.stats, null as BotStats | null),
+    trades_analyzed: parseJson<number[]>(row.trades_analyzed, []),
+    patterns: parseJson(row.patterns, [] as BotAnalysis["patterns"]),
+    model: row.model ?? null,
+    created_at: row.created_at,
+  };
+}
+
+export async function latestBotAnalysis(env: Env, botId: number): Promise<BotAnalysis | null> {
+  const row = await env.DB.prepare("SELECT * FROM bot_analyses WHERE bot_id = ? ORDER BY id DESC LIMIT 1")
+    .bind(botId)
+    .first<any>();
+  return row ? rowToAnalysis(row) : null;
+}
+
+/**
+ * A bot review needs at least this many losing closed trades. With fewer, the
+ * model has nothing to find a REPEATING pattern in and would invent lessons
+ * from a single unlucky exit — worse than no lesson at all.
+ */
+export const MIN_LOSING_TRADES = 3;
+
+export async function analyzeBot(
+  env: Env,
+  bot: { id: number; name: string; strategy_id: number | null; config: string | null },
+  options: { limit?: number } = {},
+): Promise<BotAnalysisResult> {
+  const limit = Math.min(8, Math.max(MIN_LOSING_TRADES, options.limit ?? 5));
+  const owner: LessonOwner = { strategyId: bot.strategy_id, botId: bot.id };
+
+  const { stats, losers } = await botStats(env, bot.id);
+  if (!losers.length) {
+    throw new Error(`У бота пока нет убыточных закрытых сделок — разбирать нечего (нужно минимум ${MIN_LOSING_TRADES})`);
+  }
+  if (losers.length < MIN_LOSING_TRADES) {
+    const missing = MIN_LOSING_TRADES - losers.length;
+    throw new Error(
+      `Для разбора нужно минимум ${MIN_LOSING_TRADES} убыточные сделки, у бота ${losers.length}. ` +
+        `Подождите ещё ${missing} — иначе ИИ будет делать выводы из случайности.`,
+    );
+  }
+  const picked = losers.slice(0, limit);
+
+  // Context per trade (reuses the single-trade review builder).
+  const trades: Array<Record<string, unknown>> = [];
+  const tradesUsed: BotAnalysisResult["trades_used"] = [];
+  for (const loser of picked) {
+    const loaded = await loadClosedTrade(env, loser.id);
+    if (!loaded) continue;
+    const context = await buildReviewContext(env, loaded.sell, loaded.buy, { maxPathBars: 12 });
+    trades.push({
+      trade_id: loser.id,
+      ...context.trade,
+      entry_signal: context.entry_signal,
+      indicators_at_entry: context.indicators_at_entry,
+      excursions: context.excursions,
+      price_path: context.price_path,
+      candles_note: context.candles_note || undefined,
+    });
+    tradesUsed.push({ id: loser.id, symbol: loser.symbol, net: loser.net, closed_at: loser.closed_at, candles: context.candles_count });
+  }
+  if (!trades.length) throw new Error("Не удалось загрузить данные сделок");
+
+  // Current config of the strategy (or the bot's own config).
+  let config = DEFAULT_CONFIG;
+  let strategyName: string | null = null;
+  if (bot.strategy_id) {
+    const row = await env.DB.prepare("SELECT name, params FROM strategies WHERE id = ?")
+      .bind(bot.strategy_id)
+      .first<{ name: string; params: string }>();
+    if (row) {
+      config = parseJson<StrategyConfig>(row.params, DEFAULT_CONFIG);
+      strategyName = row.name;
+    }
+  } else {
+    config = parseJson<StrategyConfig>(bot.config, DEFAULT_CONFIG);
+  }
+
+  const existingLessons = await listLessons(env, owner);
+  const payload = {
+    bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
+    stats,
+    losing_trades: trades,
+    tunable_parameters: tunableList(config),
+    existing_lessons: existingLessons.filter((l) => l.status !== "disabled").map((l) => ({ text: l.text, status: l.status })),
+    notes: [
+      "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
+      "Движок проверяет стоп-лосс раз в минуту, поэтому выход на 0–1 % хуже стопа — нормальное проскальзывание, а не ошибка.",
+      "Уроки должны дополнять, а не дублировать existing_lessons.",
+    ],
+  };
+
+  const content = await groqChat(
+    env,
+    [
+      { role: "system", content: BOT_REVIEW_SYSTEM },
+      { role: "user", content: JSON.stringify(payload) },
+    ],
+    { json: true, temperature: 0.2, maxTokens: 1800 },
+  );
+  const parsed = parseJson<any>(content, {});
+  const verdict = ["keep", "tune", "rework"].includes(parsed.verdict) ? parsed.verdict : "tune";
+  const summary = String(parsed.summary || "").slice(0, 2000);
+  const patterns = (Array.isArray(parsed.patterns) ? parsed.patterns : [])
+    .map((p: any) => ({
+      pattern: String(p?.pattern || "").trim().slice(0, 400),
+      trade_ids: Array.isArray(p?.trade_ids) ? p.trade_ids.map(Number).filter((n: number) => Number.isInteger(n)).slice(0, 10) : [],
+      severity: ["high", "medium", "low"].includes(p?.severity) ? p.severity : "medium",
+    }))
+    .filter((p: { pattern: string }) => p.pattern)
+    .slice(0, 6);
+
+  const analysisRow = await env.DB.prepare(
+    `INSERT INTO bot_analyses (bot_id, strategy_id, summary, verdict, stats, trades_analyzed, patterns, raw, model)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+  )
+    .bind(
+      bot.id,
+      bot.strategy_id,
+      summary,
+      verdict,
+      JSON.stringify(stats),
+      JSON.stringify(tradesUsed.map((t) => t.id)),
+      JSON.stringify(patterns),
+      content.slice(0, 12000),
+      env.GROQ_MODEL || "openai/gpt-oss-120b",
+    )
+    .first<{ id: number }>();
+  const analysisId = analysisRow?.id ?? null;
+
+  // Lessons: proposed, never active until the user says so. Older proposals
+  // from previous analyses are retired so the list stays short.
+  const lessonTexts = (Array.isArray(parsed.lessons) ? parsed.lessons : [])
+    .map((l: any) => String(typeof l === "string" ? l : l?.text || "").trim())
+    .filter((t: string) => t.length >= 8)
+    .slice(0, 5);
+  const known = new Set(existingLessons.map((l) => l.text.toLowerCase()));
+  const created: LessonRow[] = [];
+  for (const text of lessonTexts) {
+    if (known.has(text.toLowerCase())) continue;
+    const source = (Array.isArray(parsed.lessons) ? parsed.lessons : []).find((l: any) => (typeof l === "string" ? l : l?.text) === text);
+    const tradeIds = Array.isArray(source?.trade_ids)
+      ? source.trade_ids.map(Number).filter((n: number) => Number.isInteger(n)).slice(0, 10)
+      : [];
+    created.push(
+      await addLesson(env, owner, text, {
+        source: "ai_review",
+        status: "proposed",
+        evidence: { trade_ids: tradeIds },
+        analysisId,
+      }),
+    );
+  }
+
+  const changes = validateChanges(config, parsed.suggestions);
+  const suggestion = await createSuggestion(env, owner, changes, analysisId);
+
+  await logEvent(
+    env,
+    "info",
+    `Разбор бота: ${tradesUsed.length} убыточных сделок → ${created.length} уроков, ${changes.length} предложений`,
+    bot.id,
+  );
+
+  const analysis = analysisId ? await loadAnalysis(env, analysisId) : null;
+  return {
+    analysis: analysis!,
+    lessons: created,
+    suggestion,
+    stats,
+    losers,
+    trades_used: tradesUsed,
+    cached: false,
+  };
+}

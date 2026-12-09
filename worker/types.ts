@@ -1,0 +1,288 @@
+import { ENTRY_TIMEFRAME } from "./timeframes";
+
+export interface Env {
+  DB: D1Database;
+  DRY_RUN: string;
+  GROQ_API_KEY: string;
+  GROQ_MODEL: string;
+  TELEGRAM_BOT_TOKEN: string;
+  ENCRYPTION_KEY: string;
+  ALLOWED_EXCHANGES: string;
+  AUTH_PASSWORD?: string;
+  AUTH_SECRET?: string;
+  TELEGRAM_WEBHOOK_SECRET?: string;
+}
+
+export type IndicatorName = "ema" | "rsi" | "macd" | "bb" | "volume" | "atr";
+
+export interface StrategyConfig {
+  /** Fixed for every strategy: 1h entry inside a 4h direction. Not a setting. */
+  timeframe: string;
+  /**
+   * Which entry/exit logic runs: "classic" (indicator conditions) or
+   * "adaptive" (AdaptiveTrend momentum + ATR trailing stop). Copied from the
+   * strategy row by resolveBotConfig; defaults to classic so every stored
+   * config keeps working unchanged.
+   */
+  kind: "classic" | "adaptive";
+  symbols: string[];
+  indicators: {
+    ema: { enabled: boolean; fast: number; slow: number };
+    rsi: { enabled: boolean; period: number; buyMin: number; buyMax: number; exitAbove: number };
+    macd: { enabled: boolean; fast: number; slow: number; signal: number };
+    bb: { enabled: boolean; period: number; stdDev: number };
+    volume: { enabled: boolean; minRatio: number; spikeThreshold: number; spike: boolean };
+    trend: { enabled: boolean; periods: number[]; threshold: number };
+    atr: { enabled: boolean; period: number; slMult: number; tpMult: number; breakoutThreshold: number; breakout: boolean };
+    /**
+     * AdaptiveTrend (arXiv 2602.11708). Present only on strategies of kind
+     * "adaptive"; the classic indicator path ignores it entirely.
+     */
+    adaptive: AdaptiveConfig;
+  };
+  entry: { requireAll: boolean; minScore: number };
+  exit: { 
+    emaCrossDown: boolean; 
+    takeProfitPct: number; 
+    stopLossPct: number;
+    // Двойной выход с адаптивным тейком
+    doubleExit: {
+      enabled: boolean;                          // Включить двойной выход
+      partialExitRatio: number;                 // Процент частичного выхода (0.5 = 50%)
+      trailingStop: number;                     // Множитель ATR для трейлинга после частичного выхода
+      adaptiveTarget: {
+        enabled: boolean;                       // Включить адаптивный тейк
+        baseRewardRisk: number;                 // Базовое соотношение риска к прибыли
+        atrMultiplier: number;                  // Базовый множитель ATR
+        trendInfluence: number;                 // Влияние тренда на тейк (0-1)
+        volatilityInfluence: number;            // Влияние волатильности на тейк (0-1)
+      };
+    };
+  };
+  risk: {
+    riskPerTradePct: number;
+    maxPositionQuotePct: number;
+    /** 0 = no cap: on spot the only real limit is the free USDT balance. */
+    maxOpenTrades: number;    minConfidence: number;
+    dailyLossLimitPct: number;
+    quote: string;
+    dryRunBalance: number;
+  };
+  ai: { enabled: boolean; confirm: boolean; minConfidence: number };
+  execution: { mode: "signal" | "dry" | "live" };
+}
+
+/**
+ * AdaptiveTrend parameters. Horizons are in 4h bars (the direction timeframe),
+ * because that is where the paper's signal lives: 6h bars in the paper, 4h
+ * here — the second-best timeframe in its own comparison (Sharpe 2.08 vs 2.41)
+ * and the one this engine already aggregates from 1h.
+ */
+export interface AdaptiveConfig {
+  /** Momentum lookback in 4h bars. 22 ≈ 88 h ≈ the paper's 15 × 6 h. */
+  lookback: number;
+  /** Minimum momentum (%) to open a long. The paper tunes it monthly; 0 = any rise. */
+  entryThreshold: number;
+  /** ATR multiplier for the trailing stop. 2.5 is the paper's optimum (robust 2.0…3.5). */
+  atrMult: number;
+  /** ATR period on 4h bars. */
+  atrPeriod: number;
+  /**
+   * Hard stop under the entry, in ATR multiples, for the first bars only —
+   * a spot account cannot wait for the trailing stop to catch up if the
+   * entry is wrong from the start. 0 = off (pure paper behaviour).
+   */
+  initialStopMult: number;
+  /** Relative-strength window in days against BTC. 0 = filter off. */
+  rsDays: number;
+  /** Minimum relative strength (1.0 = same as BTC) to be tradable. */
+  rsMin: number;
+  /** BTC regime window in days: > +bullPct = bull, < −bearPct = bear. */
+  regimeDays: number;
+  regimeBullPct: number;
+  regimeBearPct: number;
+  /**
+   * The coin's OWN momentum over this many days must be > 0 to open a long.
+   * The 4h momentum (≈ 3.7 days) fires on every bounce inside a weekly slide:
+   * in Oct 2026, 15 of 20 losing entries had a negative 7-day return while
+   * their 3-day return was positive — the bounce was bought, the slide
+   * resumed. BTC-based filters cannot see this: alts fall faster than BTC.
+   * 0 = off.
+   */
+  coinMomentumDays: number;
+  /** Position size factor while BTC is in the bear regime (paper: longs lose there). */
+  bearSizeFactor: number;
+  /**
+   * Use BTC as the market barometer: gate 2 (BTC 4h not down) and gate 5
+   * (regime sizing, no longs in a bear regime). false = the coin is judged on
+   * its own trend, momentum and relative strength alone — it may be bought
+   * while BTC falls. An experiment switch set per strategy row, never a
+   * user-facing setting; absent/true keeps the paper's behaviour.
+   */
+  btcGate: boolean;
+  /** Close the position when momentum turns below this (%) — 0 = off, exit by trailing stop only. */
+  momentumExit: number;
+}
+
+export interface Candle {
+  ts: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  volume: number;
+}
+
+export interface ExchangeAccount {
+  id: number;
+  name: string;
+  exchange: string;
+  api_key_enc: string | null;
+  api_secret_enc: string | null;
+  passphrase_enc: string | null;
+  is_testnet: number;
+  is_active: number;
+  balance_quote: number | null;
+  created_at: string;
+}
+
+export interface TradeSignal {
+  symbol: string;
+  side: "buy" | "sell";
+  entry: number;
+  stop_loss: number | null;
+  /** null for AdaptiveTrend positions: the trailing stop replaces a fixed target. */
+  take_profit: number | null;
+  /** AdaptiveTrend: starting level of the ATR trailing stop (ratchets up from here). */
+  trailing_stop?: number | null;
+  /** AdaptiveTrend: position size multiplier from the BTC regime (1 = full size). */
+  size_factor?: number;
+  /** Honest 0.30…0.85 score: strength of the conditions + reward:risk − penalties. */
+  confidence: number;
+  reason: string;
+  score: number;
+  features: Record<string, unknown>;
+}
+
+export interface BotRow {
+  id: number;
+  name: string;
+  mode: string;
+  status: string;
+  exchange_account_id: number;
+  symbols: string | null;
+  strategy_id: number | null;
+  config: string | null;
+  /** 1 = the daily review re-picks the bot's coins (see worker/autoselect.ts). */
+  auto_select?: number;
+  auto_select_count?: number;
+  auto_select_at?: string | null;
+  /** JSON of the last AutoSelectResult. */
+  auto_select_result?: string | null;
+  created_at: string;
+}
+
+export const DEFAULT_ADAPTIVE: AdaptiveConfig = {
+  lookback: 22,
+  entryThreshold: 0,
+  atrMult: 2.5,
+  atrPeriod: 14,
+  initialStopMult: 3,
+  rsDays: 30,
+  rsMin: 1,
+  regimeDays: 60,
+  regimeBullPct: 15,
+  regimeBearPct: 15,
+  coinMomentumDays: 0,
+  bearSizeFactor: 0.5,
+  btcGate: true,
+  momentumExit: 0,
+};
+
+export const DEFAULT_CONFIG: StrategyConfig = {
+  timeframe: "1h",
+  kind: "classic",
+  symbols: ["BTC/USDT", "ETH/USDT"],
+  indicators: {
+    ema: { enabled: true, fast: 12, slow: 26 },
+    rsi: { enabled: true, period: 14, buyMin: 45, buyMax: 72, exitAbove: 78 },
+    macd: { enabled: false, fast: 12, slow: 26, signal: 9 },
+    bb: { enabled: false, period: 20, stdDev: 2 },
+    volume: { enabled: true, minRatio: 1.2, spikeThreshold: 3.0, spike: false },
+    trend: { enabled: true, periods: [5, 10, 20], threshold: 0.02 },
+    atr: { enabled: true, period: 14, slMult: 1.5, tpMult: 3, breakoutThreshold: 2.0, breakout: false },
+    adaptive: { ...DEFAULT_ADAPTIVE },
+  },
+  entry: { requireAll: true, minScore: 1 },
+  exit: { 
+    emaCrossDown: true, 
+    takeProfitPct: 0, 
+    stopLossPct: 0,
+    doubleExit: {
+      enabled: true,                            // Включить двойной выход по умолчанию
+      partialExitRatio: 0.6,                   // Частичный выход 60% при достижении тейка
+      trailingStop: 2.0,                       // Трейлинг 2x ATR после частичного выхода
+      adaptiveTarget: {
+        enabled: true,                          // Включить адаптивный тейк по умолчанию
+        baseRewardRisk: 2.0,                   // Базовое соотношение риска к прибыли 2:1 (реалистично)
+        atrMultiplier: 1.8,                     // Базовый множитель ATR 1.8x (более консервативно)
+        trendInfluence: 0.2,                    // Влияние тренда 20%
+        volatilityInfluence: 0.1,               // Влияние волатильности 10%
+        maxTPvsCurrent: 0.3,                   // Максимум 30% над текущей ценой (более консервативно)
+      }
+    },
+  },
+  risk: {
+    riskPerTradePct: 1,
+    maxPositionQuotePct: 20,
+    /** Per bot: at most this many open positions at once, so every bot gets a turn. */
+    maxOpenTrades: 2,
+    minConfidence: 0.6,
+    dailyLossLimitPct: 5,
+    quote: "USDT",
+    dryRunBalance: 1000,
+  },
+  ai: { enabled: true, confirm: true, minConfidence: 0.55 },
+  execution: { mode: "dry" },
+};
+
+export function mergeConfig(raw: unknown): StrategyConfig {
+  const cfg = typeof raw === "string" ? safeParse(raw) : raw;
+  const base: StrategyConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
+  if (!cfg || typeof cfg !== "object") return base;
+  const src = cfg as Partial<StrategyConfig>;
+  return {
+    ...base,
+    ...src,
+    kind: src.kind === "adaptive" ? "adaptive" : "classic",
+    symbols: Array.isArray(src.symbols) && src.symbols.length ? src.symbols.map(String) : base.symbols,
+    timeframe: ENTRY_TIMEFRAME,
+    indicators: {
+      ema: { ...base.indicators.ema, ...(src.indicators?.ema || {}) },
+      rsi: { ...base.indicators.rsi, ...(src.indicators?.rsi || {}) },
+      macd: { ...base.indicators.macd, ...(src.indicators?.macd || {}) },
+      bb: { ...base.indicators.bb, ...(src.indicators?.bb || {}) },
+      volume: { ...base.indicators.volume, ...(src.indicators?.volume || {}) },
+    trend: { ...base.indicators.trend, ...(src.indicators?.trend || {}) },
+      atr: { ...base.indicators.atr, ...(src.indicators?.atr || {}) },
+      adaptive: { ...base.indicators.adaptive, ...(src.indicators?.adaptive || {}) },
+    },
+    entry: { ...base.entry, ...(src.entry || {}) },
+    exit: { 
+      ...base.exit, 
+      ...(src.exit || {}), 
+      doubleExit: { ...base.exit.doubleExit, ...(src.exit?.doubleExit || {}) }
+    },
+    risk: { ...base.risk, ...(src.risk || {}) },
+    ai: { ...base.ai, ...(src.ai || {}), enabled: true },
+    execution: { ...base.execution, ...(src.execution || {}) },
+  };
+}
+
+function safeParse(text: string): unknown {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}

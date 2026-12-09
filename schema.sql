@@ -1,0 +1,33 @@
+CREATE TABLE IF NOT EXISTS exchanges (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  exchange TEXT NOT NULL,
+  api_key TEXT NOT NULL,
+  api_secret TEXT NOT NULL,
+  passphrase TEXT,
+  is_testnet INTEGER DEFAULT 0,
+  is_active INTEGER DEFAULT 1,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS bots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  status TEXT DEFAULT 'stopped',
+  exchange_account_id INTEGER REFERENCES exchanges(id),
+  symbols TEXT,
+  leader_id INTEGER,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS trades (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  bot_id INTEGER REFERENCES bots(id),
+  symbol TEXT NOT NULL,
+  side TEXT NOT NULL,
+  amount REAL NOT NULL,
+  price REAL NOT NULL,
+  status TEXT NOT NULL,
+  created_at DATETIME DEFAULT CURRENT_TIMESTAMP
+);
