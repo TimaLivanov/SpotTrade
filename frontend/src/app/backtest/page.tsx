@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Archive, ArchiveRestore, BarChart3, Download, FlaskConical, Lock, Play, RefreshCw, ShieldCheck, ShieldOff, TrendingDown, TrendingUp } from "lucide-react";
 import { ApiError, api, errorMessage } from "@/lib/api";
-import type { BacktestResult, BacktestStats, BacktestTrade, Strategy, StrategyConfig } from "@/lib/types";
+import type { BacktestResult, BacktestStats, BacktestTrade, MarketPulseLeader, Strategy, StrategyConfig, TopCoin } from "@/lib/types";
 import { cn, formatCompact, formatPrice, formatUsd } from "@/lib/utils";
 import { Badge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -138,6 +138,9 @@ export default function BacktestPage() {
   const [use4h, setUse4h] = useState(true);
   const [symbols, setSymbols] = useState<string[]>([]);
   const [pickerActive, setPickerActive] = useState(true);
+  const [topVolumeCoins, setTopVolumeCoins] = useState<TopCoin[]>([]);
+  const [topGrowthCoins, setTopGrowthCoins] = useState<TopCoin[]>([]);
+  const [strongLeaders, setStrongLeaders] = useState<MarketPulseLeader[]>([]);
 
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState<{ done: number; total: number; symbol: string; bars: number; need: number } | null>(null);
@@ -155,6 +158,18 @@ export default function BacktestPage() {
         if (rows.length) setStrategyId((current) => current || String(rows[0].id));
       })
       .catch((cause) => setError(errorMessage(cause)));
+
+    api.symbolTop("bybit", "USDT", 60)
+      .then((response) => {
+        const coins = response.coins ?? [];
+        setTopVolumeCoins(coins);
+        setTopGrowthCoins([...coins].sort((a, b) => b.change24h - a.change24h).slice(0, 30));
+      })
+      .catch(() => undefined);
+
+    api.marketPulse(15, 30)
+      .then((pulse) => setStrongLeaders(pulse.leaders ?? []))
+      .catch(() => undefined);
   }, []);
 
   const selected = useMemo(() => strategies.find((s) => String(s.id) === strategyId) ?? null, [strategies, strategyId]);
@@ -415,7 +430,27 @@ export default function BacktestPage() {
 
           <Card>
             <CardHeader title="Монеты" description="История докачивается с биржи один раз и сохраняется." icon={<Download size={16} />} />
-            <div className="px-5 py-4">
+            <div className="px-5 py-4 space-y-3">
+              <div className="flex flex-wrap gap-2">
+                <Button size="sm" variant="secondary" disabled={loading || !topVolumeCoins.length} onClick={() => setSymbols(topVolumeCoins.slice(0, 10).map((coin) => coin.symbol))}>
+                  Топ 10 оборота
+                </Button>
+                <Button size="sm" variant="secondary" disabled={loading || !topVolumeCoins.length} onClick={() => setSymbols(topVolumeCoins.slice(0, 20).map((coin) => coin.symbol))}>
+                  Топ 20 оборота
+                </Button>
+                <Button size="sm" variant="secondary" disabled={loading || !topGrowthCoins.length} onClick={() => setSymbols(topGrowthCoins.slice(0, 10).map((coin) => coin.symbol))}>
+                  Топ 10 роста
+                </Button>
+                <Button size="sm" variant="secondary" disabled={loading || !topGrowthCoins.length} onClick={() => setSymbols(topGrowthCoins.slice(0, 20).map((coin) => coin.symbol))}>
+                  Топ 20 роста
+                </Button>
+                <Button size="sm" variant="secondary" disabled={loading || !strongLeaders.length} onClick={() => setSymbols(strongLeaders.slice(0, 20).map((coin) => coin.symbol))}>
+                  Топ 20 силы к BTC
+                </Button>
+                <Button size="sm" variant="ghost" disabled={loading || !symbols.length} onClick={() => setSymbols([])}>
+                  Очистить
+                </Button>
+              </div>
               <SymbolPicker value={symbols} onChange={setSymbols} exchange="bybit" active={pickerActive && !loading} />
             </div>
           </Card>

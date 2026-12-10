@@ -14,7 +14,7 @@
  * warm one costs none. The pool is capped so one review always fits the
  * per-invocation subrequest budget.
  */
-import { logEvent } from "./db";
+import { getSetting, logEvent } from "./db";
 import { resolveBotConfig } from "./engine";
 import {
   allSourcesPaused,
@@ -89,6 +89,28 @@ export async function liquidCoins(
     .filter((t) => pairs.has(t.symbol) && t.price > 0 && t.volumeQuote24h > 0 && isTradableBase(t.base))
     .sort((a, b) => b.volumeQuote24h - a.volumeQuote24h);
   return { source, pairs_total, tickers: liquid, pairs };
+}
+
+async function fallbackLiquidCoins(env: Env, count: number, current: string[]): Promise<{ pairs: Set<string>; tickers: Ticker[]; source: string } | null> {
+  try {
+    const raw = await getSetting(env.DB, "market_pulse", "");
+    if (!raw) return null;
+    const stored = JSON.parse(raw);
+    const data = stored?.data;
+    const leaders = Array.isArray(data?.leaders) ? data.leaders : [];
+    const symbols = [...new Set([...current, ...leaders.map((l: any) => String(l.symbol)).filter((s: string) => s.includes("/"))])]
+      .filter((s) => isTradableBase(s.split("/")[0]))
+      .slice(0, Math.max(count, 36));
+    if (!symbols.length) return null;
+    const pairs = new Set(symbols);
+    const tickers: Ticker[] = symbols.map((symbol) => {
+      const leader = leaders.find((l: any) => l.symbol === symbol);
+      return { symbol, base: symbol.split("/")[0], quote: "USDT", price: Number(leader?.price || 0), change24h: Number(leader?.change24h || 0), high24h: 0, low24h: 0, volumeQuote24h: Number(leader?.volume24h || 0) };
+    });
+    return { pairs, tickers, source: "stored-pulse-fallback" };
+  } catch {
+    return null;
+  }
 }
 
 function parseSymbols(raw: string | null | undefined): string[] {
@@ -175,6 +197,14 @@ export async function autoSelectCoins(
     .sort((a, b) => b[1] - a[1]);
   const rank = new Map(ranked.map(([s], i) => [s, i + 1] as const));
   const target = ranked.filter(([s]) => (rs.get(s) ?? 0) >= rsMin).slice(0, count).map(([s]) => s);
+
+  // No reading at all means the venue gave no daily data (a 30-second OKX pause
+  // hit mid-review, empty pages). Writing the empty result over a working
+  // composition would leave the bot with nothing to trade until the next day,
+  // so keep the old list and let the next tick try again.
+  if (!ranked.length) {
+    return { skipped: `нет дневных данных по пулу (${pool.length} монет) — состав не изменён` };
+  }
 
   const kept: string[] = [];
   const removed: AutoSelectChange[] = [];

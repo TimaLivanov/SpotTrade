@@ -66,6 +66,7 @@ interface BotForm {
   /** The daily review re-picks the coins; when off, `symbols` is the fixed list. */
   autoSelect: boolean;
   autoSelectCount: AutoSelectCount;
+  strengthWindow: 7 | 15 | 30;
   symbols: string[];
 }
 
@@ -76,6 +77,7 @@ const emptyForm: BotForm = {
   strategyId: "",
   autoSelect: true,
   autoSelectCount: 20,
+  strengthWindow: 15,
   symbols: [],
 };
 
@@ -112,7 +114,20 @@ export default function BotsPage() {
         api.listExchanges(),
         api.listStrategies(),
       ]);
-      setBots(botRows);
+      setBots(botRows.map((bot) => ({
+        ...bot,
+        symbols: Array.isArray(bot.symbols) ? bot.symbols : [],
+        auto_select_result: bot.auto_select_result
+          ? {
+              ...bot.auto_select_result,
+              symbols: Array.isArray(bot.auto_select_result.symbols) ? bot.auto_select_result.symbols : [],
+              added: Array.isArray(bot.auto_select_result.added) ? bot.auto_select_result.added : [],
+              removed: Array.isArray(bot.auto_select_result.removed) ? bot.auto_select_result.removed : [],
+              held: Array.isArray(bot.auto_select_result.held) ? bot.auto_select_result.held : [],
+              composition: Array.isArray(bot.auto_select_result.composition) ? bot.auto_select_result.composition : [],
+            }
+          : null,
+      })));
       setExchanges(exchangeRows);
       setStrategies(strategyRows);
       if (exchangeRows.length) {
@@ -156,6 +171,7 @@ export default function BotsPage() {
       strategyId: bot.strategy_id ? String(bot.strategy_id) : "",
       autoSelect: Boolean(bot.auto_select),
       autoSelectCount: bot.auto_select_count === 10 ? 10 : 20,
+      strengthWindow: Number((bot.config as any)?.strengthWindow) === 7 || Number((bot.config as any)?.strengthWindow) === 30 ? Number((bot.config as any)?.strengthWindow) : 15,
       symbols: bot.symbols ?? [],
     });
     setFormError("");

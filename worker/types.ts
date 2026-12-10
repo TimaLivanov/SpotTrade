@@ -185,18 +185,18 @@ export interface BotRow {
 export const DEFAULT_ADAPTIVE: AdaptiveConfig = {
   lookback: 22,
   entryThreshold: 0,
-  atrMult: 2.5,
+  atrMult: 3.0,
   atrPeriod: 14,
-  initialStopMult: 3,
+  initialStopMult: 4,
   rsDays: 30,
   rsMin: 1,
   regimeDays: 60,
   regimeBullPct: 15,
   regimeBearPct: 15,
   coinMomentumDays: 0,
-  bearSizeFactor: 0.5,
+  bearSizeFactor: 0.3,
   btcGate: true,
-  momentumExit: 0,
+  momentumExit: -10,
 };
 
 export const DEFAULT_CONFIG: StrategyConfig = {
@@ -210,7 +210,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     bb: { enabled: false, period: 20, stdDev: 2 },
     volume: { enabled: true, minRatio: 1.2, spikeThreshold: 3.0, spike: false },
     trend: { enabled: true, periods: [5, 10, 20], threshold: 0.02 },
-    atr: { enabled: true, period: 14, slMult: 1.5, tpMult: 3, breakoutThreshold: 2.0, breakout: false },
+    atr: { enabled: true, period: 14, slMult: 2.0, tpMult: 4, breakoutThreshold: 2.0, breakout: false },
     adaptive: { ...DEFAULT_ADAPTIVE },
   },
   entry: { requireAll: true, minScore: 1 },
@@ -224,25 +224,25 @@ export const DEFAULT_CONFIG: StrategyConfig = {
       trailingStop: 2.0,                       // Трейлинг 2x ATR после частичного выхода
       adaptiveTarget: {
         enabled: true,                          // Включить адаптивный тейк по умолчанию
-        baseRewardRisk: 2.0,                   // Базовое соотношение риска к прибыли 2:1 (реалистично)
-        atrMultiplier: 1.8,                     // Базовый множитель ATR 1.8x (более консервативно)
-        trendInfluence: 0.2,                    // Влияние тренда 20%
-        volatilityInfluence: 0.1,               // Влияние волатильности 10%
+        baseRewardRisk: 2.5,                   // Базовое соотношение риска к прибыли 2:1 (реалистично)
+        atrMultiplier: 2.2,                     // Базовый множитель ATR 1.8x (более консервативно)
+        trendInfluence: 0.3,                    // Влияние тренда 20%
+        volatilityInfluence: 0.15,               // Влияние волатильности 10%
         maxTPvsCurrent: 0.3,                   // Максимум 30% над текущей ценой (более консервативно)
       }
     },
   },
   risk: {
-    riskPerTradePct: 1,
+    riskPerTradePct: 1.5,
     maxPositionQuotePct: 20,
     /** Per bot: at most this many open positions at once, so every bot gets a turn. */
     maxOpenTrades: 2,
-    minConfidence: 0.6,
-    dailyLossLimitPct: 5,
+    minConfidence: 0.65,
+    dailyLossLimitPct: 7,
     quote: "USDT",
     dryRunBalance: 1000,
   },
-  ai: { enabled: true, confirm: true, minConfidence: 0.55 },
+  ai: { enabled: true, confirm: true, minConfidence: 0.6 },
   execution: { mode: "dry" },
 };
 

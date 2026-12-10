@@ -3,6 +3,7 @@ import { activeLessonTexts } from "./lessons";
 import { getTradingMode, logEvent, tradingEnabled } from "./db";
 import {
   allSourcesPaused,
+  cachedCandles,
   fetchCandles,
   pauseTrigger,
   resetSubrequestBudget,
@@ -193,6 +194,12 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
       if (adaptive) queue(plan.account.exchange, symbol, DAILY_TIMEFRAME, plan.bot.id);
     }
   }
+  // BTC's daily bars are the benchmark for relative strength and the market
+  // regime: one request that every adaptive bot depends on. Put it at the head
+  // of the daily queue — queued 21st it arrived after the 50-request budget was
+  // spent, and every bot silently lost those two filters for the whole cycle.
+  const btcDaily = dailyList.findIndex((f) => f.symbol === btc);
+  if (btcDaily > 0) dailyList.unshift(dailyList.splice(btcDaily, 1)[0]);
   // When every venue is paused (rate limit + geo-block) stop asking: each further
   // call would only repeat the same error and flood the event log with copies.
   let pause = allSourcesPaused();
@@ -209,17 +216,14 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
   for (const item of [...fetchList, ...dailyList]) {
     const key = marketKey(item.exchange, item.symbol, item.timeframe);
     if (pause) {
-      failed.set(key, pause);
-      continue;
-    }
-    if (subrequestBudgetLeft() < 1) {
-      failed.set(key, "исчерпан лимит внешних запросов Cloudflare на этот цикл");
-      // Daily bars past the budget are expected with four 20-coin bots: one
-      // summary line instead of a warning per coin.
-      if (item.timeframe === DAILY_TIMEFRAME) {
-        budgetNote = `Дневные свечи не обновлены для части монет — лимит запросов Cloudflare на этот цикл`;
+      // A pause must not blind the cycle: serve whatever the cache holds and
+      // only give up on coins whose cache is empty too.
+      const fromCache = await cachedCandles(env, item.symbol, item.timeframe, 300);
+      if (fromCache) {
+        market.set(key, fromCache);
         continue;
       }
+      failed.set(key, pause);
       continue;
     }
     try {
@@ -229,7 +233,18 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
       failed.set(key, message);
       // A coin without daily history (new listing, venue gap) is not an error
       // worth a line every cycle: the strategy simply skips it.
-      const quiet = item.timeframe === DAILY_TIMEFRAME && /нет свечей|пустой ответ|не найден|Instrument/i.test(message);
+      const overBudget = /исчерпан лимит/.test(message);
+      if (overBudget) {
+        budgetNote =
+          budgetNote ??
+          (item.timeframe === DAILY_TIMEFRAME
+            ? "Дневные свечи не обновлены для части монет — лимит запросов Cloudflare на этот цикл"
+            : "Часть свечей 1h не обновлена — лимит запросов Cloudflare на этот цикл");
+      }
+      const quiet =
+        overBudget ||
+        (item.timeframe === DAILY_TIMEFRAME &&
+          /нет свечей|пустой ответ|не найден|Instrument|нет данных|в паузе|50011/i.test(message));
       if (!quiet) await logEvent(env, "warning", `Нет данных ${item.symbol} (${item.timeframe}): ${message}`, item.botId);
       const nowPaused = allSourcesPaused();
       if (nowPaused && !pause) {

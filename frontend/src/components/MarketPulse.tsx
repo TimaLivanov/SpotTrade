@@ -237,7 +237,7 @@ export function MarketPulseCard({ refreshMs = 60_000 }: { refreshMs?: number }) 
             <span className={cn("font-medium", data.stronger_total > 0 ? "text-emerald-300" : "text-red-300")}>
               {data.stronger_total} из {data.ranked}
             </span>{" "}
-            · {data.source.toUpperCase()}
+            · {String(data.source || "snapshot").toUpperCase()}
           </span>
           {data.stale ? (
             <span className="text-amber-300">{data.note ?? "Показаны последние сохранённые данные"}</span>

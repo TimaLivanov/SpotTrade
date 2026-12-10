@@ -27,9 +27,13 @@ export function AutoSelectComposition({ bot, onReviewed }: Props) {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const result = bot?.auto_select_result ?? null;
-  const composition = result?.composition?.length
-    ? result.composition
-    : (bot?.symbols ?? []).map((symbol) => ({ symbol, rs: null, reason: "" }));
+  const botSymbols = Array.isArray(bot?.symbols) ? bot.symbols : [];
+  const resultAdded = Array.isArray(result?.added) ? result.added : [];
+  const resultRemoved = Array.isArray(result?.removed) ? result.removed : [];
+  const resultComposition = Array.isArray(result?.composition) ? result.composition : [];
+  const composition = resultComposition.length
+    ? resultComposition
+    : botSymbols.map((symbol) => ({ symbol, rs: null, reason: "" }));
 
   async function reviewNow() {
     if (!bot) return;
@@ -104,16 +108,16 @@ export function AutoSelectComposition({ bot, onReviewed }: Props) {
         </p>
       )}
 
-      {result && (result.added.length || result.removed.length) ? (
+      {result && (resultAdded.length || resultRemoved.length) ? (
         <div className="space-y-1 border-t border-line/70 px-3 py-2 text-[11px]">
-          {result.added.length ? (
+          {resultAdded.length ? (
             <p className="text-emerald-300">
-              + Добавлены: {result.added.map((c) => `${c.symbol} ${rsText(c.rs)}`).join(", ")}
+              + Добавлены: {resultAdded.map((c) => `${c.symbol} ${rsText(c.rs)}`).join(", ")}
             </p>
           ) : null}
-          {result.removed.length ? (
+          {resultRemoved.length ? (
             <p className="text-red-300">
-              − Убраны: {result.removed.map((c) => `${c.symbol} ${rsText(c.rs)} (${c.reason})`).join(", ")}
+              − Убраны: {resultRemoved.map((c) => `${c.symbol} ${rsText(c.rs)} (${c.reason})`).join(", ")}
             </p>
           ) : null}
         </div>

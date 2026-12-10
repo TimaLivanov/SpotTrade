@@ -1,4 +1,8 @@
 .env
+.dev.vars
+**/.dev.vars
+.wrangler/tmp/
+**/.wrangler/
 *.db
 *.sqlite3
 __pycache__/

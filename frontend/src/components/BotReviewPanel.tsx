@@ -385,7 +385,7 @@ export function BotReviewPanel({ bots }: { bots: Bot[] }) {
             {bots.length === 0 ? <option value="">Ботов пока нет</option> : null}
             {bots.map((item) => (
               <option key={item.id} value={item.id}>
-                {`${item.name} · ${item.symbols.length} монет · ${item.status === "running" ? "работает" : "остановлен"}`}
+                {`${item.name} · ${Array.isArray(item.symbols) ? item.symbols.length : 0} монет · ${item.status === "running" ? "работает" : "остановлен"}`}
               </option>
             ))}
           </select>

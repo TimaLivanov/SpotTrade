@@ -1,5 +1,6 @@
 import { atrEma, ema, last, rsi } from "./indicators";
 import { calculateTechnicalTarget } from "./enhanced_exits";
+import { calculateBulkowskiExitLevels } from "./bulkowski_exits";
 import type { Candle, StrategyConfig, Env } from "./types";
 
 /**
@@ -170,6 +171,7 @@ export async function protectiveLevels(
   entryPrice: number,
   overrides: { stop_loss?: number | null; take_profit?: number | null } = {},
   env?: Env,
+  symbol = "UNKNOWN",
 ): ProtectiveLevels {
   const ind = config.indicators;
   const atrSeries = ind.atr.enabled ? atrEma(candles, ind.atr.period) : null;
@@ -185,6 +187,8 @@ export async function protectiveLevels(
   let stopDistance = atrValue ? atrValue * ind.atr.slMult : entryPrice * (stopPct / 100);
   let targetDistance = atrValue ? atrValue * ind.atr.tpMult : entryPrice * (targetPct / 100);
   const source: "atr" | "pct" = atrValue ? "atr" : "pct";
+
+  
 
   // Clamp the stop into a sane band; keep the target at least MIN_RR away.
   const minStop = entryPrice * (MIN_STOP_PCT / 100);
@@ -264,6 +268,34 @@ export async function protectiveLevels(
     result.remaining_trailing_stop = roundPrice(remainingStopLoss);
   }
   
+  // Try Bulkowski pattern-based exit levels after initial calculation
+  try {
+    const currentPrice = candles[candles.length - 1]?.close || entryPrice;
+    const bulkowskiLevels = calculateBulkowskiExitLevels(candles, entryPrice, currentPrice, config);
+    if (bulkowskiLevels.patterns.length > 0) {
+      console.log(`Bulkowski pattern detected for ${symbol}: ${bulkowskiLevels.reasoning}`);
+      
+      // Update result with Bulkowski levels
+      result.stop_loss = roundPrice(bulkowskiLevels.stop_loss);
+      result.take_profit = roundPrice(bulkowskiLevels.take_profit);
+      
+      // Set additional parameters for double exit if enabled
+      if (doubleExitEnabled && bulkowskiLevels.partial_exit) {
+        result.partial_exit_ratio = 0.6;
+        result.trailing_stop = bulkowskiLevels.trailing_stop;
+      }
+      
+      // Update remaining levels if double exit is enabled
+      if (doubleExitEnabled && config.exit.doubleExit?.trailingStop) {
+        result.remaining_stop_loss = roundPrice(bulkowskiLevels.stop_loss);
+        result.remaining_take_profit = roundPrice(bulkowskiLevels.take_profit);
+        result.remaining_trailing_stop = roundPrice(bulkowskiLevels.stop_loss);
+      }
+    }
+  } catch (error) {
+    console.error("Error calculating Bulkowski levels, using standard method:", error);
+  }
+   
   return result;
 }
 

@@ -7,6 +7,12 @@ import type { TopCoin } from "@/lib/types";
 import { cn, formatCompact, formatPrice } from "@/lib/utils";
 
 /** "btc-usdt" / "BTCUSDT" → "BTC/USDT" (the venue check on save has the final word). */
+const BLOCKED_BASES = new Set([
+  "USDT", "USDC", "DAI", "TUSD", "FDUSD", "USDE", "USDD", "PYUSD", "BUSD", "USDP", "GUSD",
+  "FRAX", "LUSD", "SUSD", "EURC", "EURT", "EURS", "USTC", "USDS", "USD1", "RLUSD", "XAUT", "PAXG",
+  "WBTC", "WETH", "WBNB", "STETH", "WSTETH", "WBETH", "CBETH", "RETH", "METH", "STSOL", "JITOSOL", "MSOL",
+]);
+
 function canonical(raw: string, quote: string): string {
   const s = raw.trim().toUpperCase().replace("-", "/");
   if (s.includes("/")) return s;
@@ -75,6 +81,11 @@ export function SymbolPicker({ value, onChange, exchange = "bybit", quote = "USD
     const symbol = canonical(raw, quote);
     if (!/^[A-Z0-9]+\/[A-Z0-9]+$/.test(symbol)) {
       setManualError("Формат: BTC или BTC/USDT");
+      return;
+    }
+    const base = symbol.split("/")[0];
+    if (BLOCKED_BASES.has(base)) {
+      setManualError("Стейблы, wrapped и производные монеты торговать нельзя");
       return;
     }
     if (selected.has(symbol)) {

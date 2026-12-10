@@ -240,7 +240,15 @@ async function fetchOkx(url: string, timeoutMs: number, ignoreCooldown = false):
     );
   }
   const data = await fetchJson(url, undefined, timeoutMs);
-  if (data?.code === "50011") throw new Error(`50011: ${data.msg}`);
+  if (data?.code === "50011") {
+    // The OKX limit is a 2-second window on a SHARED egress IP, so a single
+    // 1.5 s wait usually clears it. Pausing the venue for 30 s on the first
+    // refusal used to blind the whole cycle — one symbol killed the other 34.
+    await sleep(1500);
+    const retry = await fetchJson(url, undefined, timeoutMs);
+    if (retry?.code === "50011") throw new Error(`50011: ${retry.msg}`);
+    return retry;
+  }
   return data;
 }
 
@@ -567,9 +575,22 @@ export async function fetchCandles(
   // carries the last fetch across runs so a 1h pair is fetched once per TTL
   // window, not once per cycle.
   const stored = env ? await loadStoredCandles(env, key) : null;
-  if (stored && Date.now() - stored.at < ttl) {
-    candleCache.set(key, stored);
+  if (stored?.unavailable) {
+    // A pair the venues refused recently: skip the request for a few minutes
+    // instead of paying for the same refusal on every cycle.
+    if (Date.now() - stored.at < NEG_TTL_MS) throw new Error(stored.unavailable);
+  } else if (stored && stored.data.length && Date.now() - stored.at < ttl) {
+    candleCache.set(key, { at: stored.at, data: stored.data });
     return stored.data.slice(-limit);
+  }
+  // The cache is free, the venue is not: when the 50-request budget of this
+  // invocation is spent, cached bars are still served and only a real miss
+  // fails. Checking the budget before the cache (as the engine used to do) made
+  // BTC's daily bars "disappear" simply because they were queued last.
+  if (subrequestBudgetLeft() < 1) {
+    const fallback = cached ?? (stored && stored.data.length ? stored : null);
+    if (fallback && Date.now() - fallback.at < STALE_CANDLES_MS) return fallback.data.slice(-limit);
+    throw new Error("исчерпан лимит внешних запросов Cloudflare на этот цикл");
   }
   try {
     const { source, value } = await fromDataSource(
@@ -588,31 +609,82 @@ export async function fetchCandles(
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     // Serve stale data rather than failing the whole cycle when every venue hiccups.
-    const fallback = cached ?? stored;
+    const fallback = cached ?? (stored && stored.data.length ? stored : null);
     if (fallback && Date.now() - fallback.at < STALE_CANDLES_MS) return fallback.data.slice(-limit);
+    // Remember a pair that has NO usable data at all (neither venue lists it, or
+    // both refuse it) for a few minutes. Global pauses and the budget are not
+    // pair properties, so they are never cached.
+    if (env && !isCooldownError(message) && !/исчерпан лимит/.test(message)) {
+      await storeCandles(env, key, `${NEG_PREFIX}${message.slice(0, 180)}`, { at: Date.now(), data: [] });
+    }
     // A venue pause is not a typo in the pair: don't suggest checking the ticker.
     if (isCooldownError(message)) throw new Error(message.slice(0, 400));
     throw new Error(`${message}. Проверьте тикер — например, TRX вместо TRON.`.slice(0, 400));
   }
 }
 
+/**
+ * Bars the cache can serve with no network request at all.
+ *
+ * A paused venue (OKX 50011 on the shared IP, Bybit geo-block) used to blind
+ * the whole cycle: every symbol was marked "no data" before the cache was even
+ * consulted. The engine now asks this first, so a pause only costs the symbols
+ * whose cache is empty instead of every coin of every bot.
+ */
+export async function cachedCandles(
+  env: Env | null,
+  symbol: string,
+  timeframe = "1h",
+  limit = 200,
+): Promise<Candle[] | null> {
+  const canonical = toCanonicalSymbol(symbol);
+  const key = `${canonical}|${timeframe}`;
+  const ttl = candleTtlMs(timeframe);
+  const mem = candleCache.get(key);
+  if (mem && Date.now() - mem.at < ttl) return mem.data.slice(-limit);
+  const stored = env ? await loadStoredCandles(env, key) : null;
+  if (stored && stored.data.length && Date.now() - stored.at < ttl) {
+    candleCache.set(key, { at: stored.at, data: stored.data });
+    return stored.data.slice(-limit);
+  }
+  // During a pause a few-minutes-old bar still beats a blind cycle; the entry
+  // rules themselves require a bar closed within the last 15 minutes.
+  const stale = mem ?? (stored && stored.data.length ? stored : null);
+  if (stale && Date.now() - stale.at < STALE_CANDLES_MS) return stale.data.slice(-limit);
+  return null;
+}
+
 interface CandleCacheEntry {
   at: number;
   data: Candle[];
-}
-const candleCache = new Map<string, CandleCacheEntry>();
+}const candleCache = new Map<string, CandleCacheEntry>();
 /** Stored candles older than this are never served, even as a fallback. */
 const STALE_CANDLES_MS = 2 * 60 * 60_000;
+/** How long a pair keeps failing without a request ("unavailable:<reason>" rows). */
+const NEG_TTL_MS = 5 * 60_000;
+const NEG_PREFIX = "unavailable:";
 
-async function loadStoredCandles(env: Env, key: string): Promise<CandleCacheEntry | null> {
+interface StoredCandles {
+  at: number;
+  data: Candle[];
+  /** Present when the row is a remembered failure rather than candles. */
+  unavailable?: string;
+}
+
+async function loadStoredCandles(env: Env, key: string): Promise<StoredCandles | null> {
   try {
     const row = await env.DB.prepare("SELECT source, candles, fetched_at FROM candle_cache WHERE key = ?")
       .bind(key)
       .first<{ source: string; candles: string; fetched_at: number }>();
     if (!row) return null;
+    const at = Number(row.fetched_at) || 0;
+    if (!at) return null;
+    if (String(row.source || "").startsWith(NEG_PREFIX)) {
+      return { at, data: [], unavailable: String(row.source).slice(NEG_PREFIX.length) };
+    }
     const data = JSON.parse(row.candles) as Candle[];
     if (!Array.isArray(data) || !data.length) return null;
-    return { at: Number(row.fetched_at) || 0, data };
+    return { at, data };
   } catch {
     return null; // table missing / bad row — fall through to the network
   }

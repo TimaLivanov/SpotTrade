@@ -128,7 +128,7 @@ async function regimeParams(env: Env): Promise<{ days: number; bullPct: number; 
   } catch {
     // fall through to the defaults
   }
-  return fallback;
+  return { days: 30, bullPct: 10, bearPct: 10 };
 }
 
 async function loadStored(env: Env): Promise<StoredPulse | null> {
