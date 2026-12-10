@@ -188,7 +188,10 @@ export async function protectiveLevels(
   let targetDistance = atrValue ? atrValue * ind.atr.tpMult : entryPrice * (targetPct / 100);
   const source: "atr" | "pct" = atrValue ? "atr" : "pct";
 
-  
+  // Function scope on purpose: `enforceRealisticTP` below needs the price even
+  // when the adaptive-target branch is skipped. Declared inside that `if` it was
+  // a ReferenceError for every classic setup, manual buy and backtest run.
+  const currentPrice = candles[candles.length - 1]?.close || entryPrice;
 
   // Clamp the stop into a sane band; keep the target at least MIN_RR away.
   const minStop = entryPrice * (MIN_STOP_PCT / 100);
@@ -201,8 +204,6 @@ export async function protectiveLevels(
 
   // Если включен двойной выход и технический тейк, пересчитываем тейк
   if (doubleExitEnabled && config.exit.doubleExit.adaptiveTarget?.enabled) {
-    const currentPrice = candles[candles.length - 1]?.close || entryPrice;
-    
     // Используем новую систему технического анализа
     try {
       const technicalResult = await calculateTechnicalTarget(
@@ -270,7 +271,6 @@ export async function protectiveLevels(
   
   // Try Bulkowski pattern-based exit levels after initial calculation
   try {
-    const currentPrice = candles[candles.length - 1]?.close || entryPrice;
     const bulkowskiLevels = calculateBulkowskiExitLevels(candles, entryPrice, currentPrice, config);
     if (bulkowskiLevels.patterns.length > 0) {
       console.log(`Bulkowski pattern detected for ${symbol}: ${bulkowskiLevels.reasoning}`);

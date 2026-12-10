@@ -19,6 +19,7 @@ import {
   subrequestBudgetLeft,
   subrequestReport,
   subrequestsUsed,
+  toCanonicalSymbol,
 } from "./exchanges";
 import { evaluateEntry } from "./strategy";
 import { aggregateCandles, ENTRY_TIMEFRAME, higherTrend, TREND_TIMEFRAME } from "./timeframes";
@@ -304,12 +305,16 @@ export default {
         const recentTrades = await env.DB.prepare("SELECT * FROM trades ORDER BY created_at DESC LIMIT 10").all<any>();
         const openPositions = await env.DB.prepare("SELECT * FROM positions WHERE status='open' ORDER BY id").all<any>();
         const topCoins = await env.DB.prepare("SELECT symbol, SUM(pnl) AS net_pnl, COUNT(*) AS trades FROM trades GROUP BY symbol ORDER BY net_pnl DESC LIMIT 7").all<any>();
+        const signalCount = await env.DB.prepare("SELECT COUNT(*) AS total FROM signals").first<{ total: number }>();
+        const recentSignals = await env.DB.prepare(
+          "SELECT * FROM signals ORDER BY created_at DESC, id DESC LIMIT 10",
+        ).all<any>();
         const coins = (topCoins.results || []) as any[];
         const profitable = coins.filter(c => Number(c.net_pnl) > 0);
         const losing = coins.filter(c => Number(c.net_pnl) < 0);
         const profitableTotal = profitable.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
         const losingTotal = losing.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
-        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0) }, signals: 0, recent_trades: recentTrades.results || [], recent_signals: [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0) });
+        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0) }, signals: Number(signalCount?.total || 0), recent_trades: recentTrades.results || [], recent_signals: recentSignals.results || [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0) });
       }
       if (path === "/api/v1/stats/coins" && method === "GET") {
         const rows = await env.DB.prepare("SELECT symbol, SUM(pnl) AS net_pnl, COUNT(*) AS trades, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades GROUP BY symbol ORDER BY net_pnl DESC LIMIT 50").all<any>();
@@ -809,17 +814,21 @@ export default {
         const symbol = url.searchParams.get("symbol");
         const botId = url.searchParams.get("bot_id");
         const mode = url.searchParams.get("mode");
-        const clauses = ["status!='open'", "pnl IS NOT NULL"];
+        const clauses = ["t.status!='open'", "t.pnl IS NOT NULL"];
         const binds: any[] = [];
-        if (symbol) { clauses.push("symbol = ?"); binds.push(symbol); }
-        if (botId) { clauses.push("bot_id = ?"); binds.push(Number(botId)); }
-        if (mode) { clauses.push("mode = ?"); binds.push(mode === "demo" ? "dry" : mode); }
+        if (symbol) { clauses.push("t.symbol = ?"); binds.push(symbol); }
+        if (botId) { clauses.push("t.bot_id = ?"); binds.push(Number(botId)); }
+        if (mode) { clauses.push("t.mode = ?"); binds.push(mode === "demo" ? "dry" : mode); }
         const where = clauses.join(" AND ");
-        const itemWhere = ["status!='open'", "pnl IS NOT NULL"];
         const safeLimit = Math.max(1, Math.min(100, limit));
         const safeOffset = Math.max(0, offset);
         const { results } = await env.DB.prepare(
-          `SELECT * FROM trades WHERE ${itemWhere.join(" AND ")} ORDER BY created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
+          `SELECT t.*, e.price AS entry_price, e.created_at AS entry_created_at, e.cost AS entry_cost,
+                  e.amount AS entry_amount, e.fee AS entry_fee_value, e.order_id AS entry_order_id_value
+             FROM trades t
+             LEFT JOIN trades e ON e.id = t.entry_trade_id
+            WHERE ${where}
+            ORDER BY t.created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
         ).all<any>();
         const items = (results || []).map((t: any) => ({
           id: t.id,
@@ -848,13 +857,13 @@ export default {
           order_id: t.order_id ?? null,
           stop_loss: t.stop_loss ?? null,
           take_profit: t.take_profit ?? null,
-          buy_price: null,
-          buy_cost: null,
-          buy_amount: null,
-          buy_fee: null,
-          opened_at: null,
+          buy_price: t.entry_price != null ? Number(t.entry_price) : null,
+          buy_cost: t.entry_cost != null ? Number(t.entry_cost) : null,
+          buy_amount: t.entry_amount != null ? Number(t.entry_amount) : null,
+          buy_fee: t.entry_fee_value != null ? Number(t.entry_fee_value) : null,
+          opened_at: t.entry_created_at ?? null,
           entry_reason: null,
-          entry_order_id: null,
+          entry_order_id: t.entry_order_id_value ?? null,
           review_id: null,
           review_score: null,
           review_verdict: null,
@@ -958,6 +967,119 @@ export default {
            ORDER BY s.id DESC`
         ).all<any>();
         return json(results);
+      }
+
+      // --- Charts (страница «Графики») ---
+      // The chart page draws candles with lightweight-charts and expects marker
+      // times in SECONDS (frontend/src/lib/types.ts, ChartResponse). Candles
+      // come from the same 4-minute cache the engine uses, so opening a chart
+      // costs the venue nothing until the cache expires.
+      const CHART_TIMEFRAMES = ["1m", "5m", "15m", "1h", "4h", "1d"];
+      const chartTimeframe = (): string => {
+        const requested = String(url.searchParams.get("timeframe") || ENTRY_TIMEFRAME).toLowerCase();
+        return CHART_TIMEFRAMES.includes(requested) ? requested : ENTRY_TIMEFRAME;
+      };
+      const chartLimit = (): number => Math.min(Math.max(Number(url.searchParams.get("limit") || "300") || 300, 50), 500);
+      const isoSeconds = (value: unknown): number | null => {
+        if (!value) return null;
+        const text = String(value);
+        const ms = Date.parse(text.includes("T") ? text : `${text.replace(" ", "T")}Z`);
+        return Number.isFinite(ms) ? Math.floor(ms / 1000) : null;
+      };
+      const chartCandles = (symbol: string, timeframe: string, limit: number) =>
+        fetchCandles(env, "bybit", symbol, timeframe, limit);
+
+      if (path === "/api/v1/candles" && method === "GET") {
+        const symbol = toCanonicalSymbol(String(url.searchParams.get("symbol") || "BTC/USDT"));
+        const timeframe = chartTimeframe();
+        const candles = await chartCandles(symbol, timeframe, chartLimit());
+        return json({
+          kind: "symbol",
+          symbol,
+          timeframe,
+          exchange: String(url.searchParams.get("exchange") || "bybit"),
+          candles,
+          markers: { current: candles[candles.length - 1]?.close ?? null },
+        });
+      }
+
+      const positionChart = path.match(/^\/api\/v1\/positions\/(\d+)\/chart$/);
+      if (positionChart && method === "GET") {
+        const row = await env.DB.prepare("SELECT * FROM positions WHERE id = ?")
+          .bind(Number(positionChart[1]))
+          .first<any>();
+        if (!row) return error("Position not found", 404);
+        const timeframe = chartTimeframe();
+        const candles = await chartCandles(String(row.symbol), timeframe, chartLimit());
+        return json({
+          kind: "position",
+          symbol: row.symbol,
+          timeframe,
+          exchange: "bybit",
+          candles,
+          markers: {
+            entry: { price: Number(row.avg_price) || null, time: isoSeconds(row.opened_at) },
+            stop_loss: row.stop_loss ?? null,
+            take_profit: row.take_profit ?? null,
+            trailing_stop: row.trailing_stop ?? null,
+            current: candles[candles.length - 1]?.close ?? null,
+          },
+          position: {
+            id: row.id,
+            amount: Number(row.amount || 0),
+            avg_price: Number(row.avg_price || 0),
+            opened_at: row.opened_at ?? null,
+            status: row.status ?? "open",
+          },
+        });
+      }
+
+      const tradeChart = path.match(/^\/api\/v1\/trades\/(\d+)\/chart$/);
+      if (tradeChart && method === "GET") {
+        const row = await env.DB.prepare("SELECT * FROM trades WHERE id = ?")
+          .bind(Number(tradeChart[1]))
+          .first<any>();
+        if (!row) return error("Trade not found", 404);
+        // The closing row carries the sell; the opening buy is the row it points
+        // at (entry_trade_id). Older rows have no pointer — then take the latest
+        // buy of the same bot and symbol before the close.
+        const entry = row.entry_trade_id
+          ? await env.DB.prepare("SELECT * FROM trades WHERE id = ?").bind(row.entry_trade_id).first<any>()
+          : await env.DB.prepare(
+              "SELECT * FROM trades WHERE symbol = ? AND side = 'buy' AND price IS NOT NULL AND created_at <= ? AND (bot_id IS ? OR ? IS NULL) ORDER BY created_at DESC LIMIT 1",
+            )
+              .bind(row.symbol, row.closed_at || row.created_at, row.bot_id ?? null, row.bot_id ?? null)
+              .first<any>();
+        const timeframe = chartTimeframe();
+        const candles = await chartCandles(String(row.symbol), timeframe, chartLimit());
+        return json({
+          kind: "trade",
+          symbol: row.symbol,
+          timeframe,
+          exchange: String(row.exchange || "bybit"),
+          candles,
+          markers: {
+            entry: {
+              price: entry ? Number(entry.price) || null : null,
+              time: isoSeconds(entry?.created_at ?? row.created_at),
+            },
+            exit: { price: Number(row.price) || null, time: isoSeconds(row.closed_at ?? row.created_at) },
+            stop_loss: row.stop_loss ?? null,
+            take_profit: row.take_profit ?? null,
+          },
+          trade: {
+            id: row.id,
+            amount: Number(row.amount || 0),
+            buy_price: entry ? Number(entry.price) || null : null,
+            sell_price: Number(row.price || 0),
+            pnl: row.pnl ?? null,
+            net_pnl: row.net_pnl ?? null,
+            mode: row.mode ?? null,
+            opened_at: entry?.created_at ?? null,
+            closed_at: row.closed_at ?? row.created_at ?? null,
+            reason: row.reason ?? null,
+          },
+        });
       }
 
       // --- Settings ---
