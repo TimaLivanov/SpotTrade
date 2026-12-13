@@ -1,4 +1,4 @@
-import { groqChat } from "./ai";
+import { groqChat, parseJsonObject } from "./ai";
 import { fetchCandles } from "./exchanges";
 import { atrEma, bollinger, ema, last, macd, rsi, volumeRatio } from "./indicators";
 import type { Candle, Env } from "./types";
@@ -486,7 +486,10 @@ export async function analyzeTrade(
     { json: true, temperature: 0.2, maxTokens: 1400 },
   );
 
-  const parsed = safeParse(content) ?? {};
+  // json_object mode still allows fences or trailing prose, and a strict parse
+  // then wipes the whole review to the default mixed/5. parseJsonObject strips
+  // the wrapper first.
+  const parsed = parseJsonObject<any>(content) ?? {};
   const verdict = ["good", "mixed", "bad"].includes(parsed.verdict) ? parsed.verdict : "mixed";
   const score = Math.max(1, Math.min(10, Math.round(Number(parsed.score) || 5)));
   const summary = String(parsed.summary || "").slice(0, 2000);

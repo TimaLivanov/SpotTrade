@@ -824,9 +824,13 @@ export default {
         const safeOffset = Math.max(0, offset);
         const { results } = await env.DB.prepare(
           `SELECT t.*, e.price AS entry_price, e.created_at AS entry_created_at, e.cost AS entry_cost,
-                  e.amount AS entry_amount, e.fee AS entry_fee_value, e.order_id AS entry_order_id_value
+                  e.amount AS entry_amount, e.fee AS entry_fee_value, e.order_id AS entry_order_id_value,
+                  e.reason AS entry_reason_value, b.name AS bot_name_value,
+                  tr.id AS review_id, tr.score AS review_score, tr.verdict AS review_verdict
              FROM trades t
              LEFT JOIN trades e ON e.id = t.entry_trade_id
+             LEFT JOIN bots b ON b.id = t.bot_id
+             LEFT JOIN trade_reviews tr ON tr.trade_id = t.id
             WHERE ${where}
             ORDER BY t.created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
         ).all<any>();
@@ -852,7 +856,7 @@ export default {
           exchange_name: t.exchange ?? null,
           exchange_account_id: t.exchange_account_id ?? null,
           bot_id: t.bot_id ?? null,
-          bot_name: null,
+          bot_name: t.bot_name_value ?? null,
           closed_at: t.closed_at || t.created_at,
           order_id: t.order_id ?? null,
           stop_loss: t.stop_loss ?? null,
@@ -862,11 +866,11 @@ export default {
           buy_amount: t.entry_amount != null ? Number(t.entry_amount) : null,
           buy_fee: t.entry_fee_value != null ? Number(t.entry_fee_value) : null,
           opened_at: t.entry_created_at ?? null,
-          entry_reason: null,
+          entry_reason: t.entry_reason_value ?? null,
           entry_order_id: t.entry_order_id_value ?? null,
-          review_id: null,
-          review_score: null,
-          review_verdict: null,
+          review_id: t.review_id ?? null,
+          review_score: t.review_score != null ? Number(t.review_score) : null,
+          review_verdict: t.review_verdict ?? null,
         }));
         const totals = await env.DB.prepare(
           `SELECT COUNT(*) AS total, SUM(pnl) AS pnl, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades WHERE status!='open' AND pnl IS NOT NULL`,
@@ -1082,6 +1086,16 @@ export default {
         });
       }
 
+      // --- Stored AI review of one closed trade ---
+      // The trade card asks for this on mount so a saved review shows without a
+      // model call. `null` is a normal answer when the trade was never reviewed.
+      const tradeReview = path.match(/^\/api\/v1\/trades\/(\d+)\/review$/);
+      if (tradeReview && method === "GET") {
+        const tradeId = Number(tradeReview[1]);
+        const review = await getTradeReview(env, tradeId);
+        return json({ trade_id: tradeId, review });
+      }
+
       // --- Settings ---
       if (path === "/api/v1/settings" && method === "GET") {
         const { results } = await env.DB.prepare("SELECT key, value FROM settings").all<any>();
@@ -1130,6 +1144,29 @@ export default {
           market: buildMarketContext(candles, {}, true),
         });
         return json({ analysis, symbol, timeframe, exchange });
+      }
+
+      // --- AI review of one closed trade ---
+      // The TradeReviewPanel POSTs here. review.ts was already written but was
+      // never routed, so the button always got a 404 from the fallback below.
+      if (path === "/api/v1/ai/analyze-trade" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          trade_id?: number | string;
+          force?: boolean;
+        };
+        const tradeId = Number(body.trade_id);
+        if (!Number.isFinite(tradeId) || tradeId <= 0) {
+          return error("Не указан trade_id", 400);
+        }
+        try {
+          const result = await analyzeTrade(env, tradeId, { force: Boolean(body.force) });
+          return json(result);
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          // A buy row (or a missing id) is not a reviewable closed trade.
+          if (/не найдена/i.test(message)) return error(message, 404);
+          return error(message, 502);
+        }
       }
 
       return error("Not found", 404);
