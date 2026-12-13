@@ -607,6 +607,10 @@ export interface AdaptivePosition {
   stop_loss: number | null;
   /** Current trailing level; null until the first ratchet (then = the entry level). */
   trailing_stop: number | null;
+  /** 1 when the 50% partial exit already fired. */
+  partial_exit_done: number | null;
+  /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
+  highest_price: number | null;
 }
 
 export interface AdaptiveStep {
@@ -615,6 +619,8 @@ export interface AdaptiveStep {
   trailing_stop: number | null;
   /** True when the level moved — the caller persists it. */
   changed: boolean;
+  /** When set, the engine must execute a partial exit and persist these new levels. */
+  partial: { ratio: number; newStop: number; newTrailing: number } | null;
 }
 
 /**
@@ -648,7 +654,7 @@ export function manageAdaptive(
   const lastBar = window[window.length - 1];
   const price = lastBar?.close ?? 0;
   const start = position.trailing_stop !== null && Number(position.trailing_stop) > 0 ? Number(position.trailing_stop) : null;
-  const idle: AdaptiveStep = { exit: { exit: false, reason: "", price, kind: "none" }, trailing_stop: start, changed: false };
+  const idle: AdaptiveStep = { exit: { exit: false, reason: "", price, kind: "none" }, trailing_stop: start, changed: false, partial: null };
   if (!lastBar) return idle;
 
   const bucket = timeframeMs(TREND_TIMEFRAME);
@@ -657,7 +663,45 @@ export function manageAdaptive(
   const indexByBucket = new Map<number, number>();
   for (let k = 0; k < h4Completed.length; k += 1) indexByBucket.set(h4Completed[k].ts, k);
 
-  const hard = p.initialStopMult > 0 ? Number(position.stop_loss) : 0;
+  const entry = position.avg_price;
+  const atr4h = atrSeries.length ? atrSeries[atrSeries.length - 1] : null;
+  const partialDone = Number(position.partial_exit_done ?? 0) === 1;
+  const highest = position.highest_price ?? null;
+
+  // ------------------------------------------------------------------
+  // 1. ЧАСТИЧНЫЙ ВЫХОД (Вариант Б).
+  //    При росте на +1×ATR от входа продаём 50% позиции, переносим стоп
+  //    на безубыток, оставшуюся половину держим на трейлинге от пика.
+  // ------------------------------------------------------------------
+  if (!partialDone && atr4h && atr4h > 0 && price >= entry + atr4h) {
+    const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
+    return {
+      exit: {
+        exit: true,
+        reason: `Частичный выход 50%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
+        price,
+        kind: "target",
+        partial_exit_ratio: 0.5,
+      },
+      trailing_stop: newTrailing,
+      changed: true,
+      partial: { ratio: 0.5, newStop: entry, newTrailing },
+    };
+  }
+
+  // ------------------------------------------------------------------
+  // 2. Хард-стоп: после частичного выхода — на безубытке, иначе —
+  //    initialStopMult × ATR от цены входа.
+  // ------------------------------------------------------------------
+  let hard: number;
+  if (partialDone) {
+    hard = entry; // безубыток
+  } else if (p.initialStopMult > 0 && atr4h) {
+    hard = entry - p.initialStopMult * atr4h;
+  } else {
+    hard = 0;
+  }
+
   let stop = start;
   let changed = false;
 
@@ -670,6 +714,7 @@ export function manageAdaptive(
         exit: { exit: true, kind: "stop", reason: `Стоп-лосс ${roundPrice(hard)}`, price: roundPrice(Math.min(fill, hard)) },
         trailing_stop: stop,
         changed,
+        partial: null,
       };
     }
     if (forming) continue;
@@ -680,6 +725,7 @@ export function manageAdaptive(
         exit: { exit: true, kind: "stop", reason: `Трейлинг-стоп ${roundPrice(stop)}`, price: roundPrice(fill) },
         trailing_stop: stop,
         changed,
+        partial: null,
       };
     }
     // The last hour of a 4h bucket closes it: ratchet with that bucket's close.
@@ -689,9 +735,15 @@ export function manageAdaptive(
       if (k !== undefined) {
         const atr = atrSeries[k];
         if (atr !== null && atr > 0) {
-          const candidate = h4Completed[k].close - p.atrMult * atr;
+          let candidate: number;
+          if (partialDone && highest) {
+            // После частичного выхода — трейлинг от пика цены.
+            candidate = roundPrice(highest - p.atrMult * atr);
+          } else {
+            candidate = h4Completed[k].close - p.atrMult * atr;
+          }
           if (stop === null || candidate > stop) {
-            stop = roundPrice(candidate);
+            stop = candidate;
             changed = true;
           }
         }
@@ -706,8 +758,9 @@ export function manageAdaptive(
         exit: { exit: true, kind: "indicator", reason: `Момент 4h ${fmtPct(mom)} < ${fmtPct(p.momentumExit)}`, price },
         trailing_stop: stop,
         changed,
+        partial: null,
       };
     }
   }
-  return { exit: idle.exit, trailing_stop: stop, changed };
+  return { exit: idle.exit, trailing_stop: stop, changed, partial: null };
 }

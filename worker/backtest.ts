@@ -240,6 +240,17 @@ export function backtestSymbol(
     trailing_stop: number | null;
     amount: number;
     cost: number;
+    /** Cost of the whole position at entry (does not shrink on a partial exit). */
+    invested: number;
+    /** Highest close since entry — the peak for trailing after a partial exit. */
+    highest: number;
+    /** True once the 50% partial exit fired (mirrors positions.partial_exit_done). */
+    partial_done: boolean;
+    /** Realized gross P&L and fees of the partial exit; added to the final trade. */
+    partial_gross: number;
+    partial_net: number;
+    partial_fees: number;
+    partial_reason: string | null;
     entry_reason: string;
     confidence: number;
   } | null = null;

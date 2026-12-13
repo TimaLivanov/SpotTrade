@@ -67,6 +67,10 @@ interface OpenPositionRow {
   take_profit: number | null;
   /** AdaptiveTrend: the ATR trailing level; null for classic positions. */
   trailing_stop: number | null;
+  /** 1 when the 50% partial exit already fired. */
+  partial_exit_done: number | null;
+  /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
+  highest_price: number | null;
   updated_at: string | null;
   opened_at: string | null;
   bot_id: number | null;
@@ -459,10 +463,10 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, amount, avg_price, stop_loss, take_profit, trailing_stop, updated_at, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0",
+        "SELECT id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol)
-        .first<{ id: number; amount: number; avg_price: number; stop_loss: number | null; take_profit: number | null; trailing_stop: number | null; updated_at: string | null; opened_at: string | null }>();
+        .first<{ id: number; amount: number; avg_price: number; stop_loss: number | null; take_profit: number | null; trailing_stop: number | null; partial_exit_done: number | null; highest_price: number | null; updated_at: string | null; opened_at: string | null }>();
 
       if (position) {
         // Only bars since the last check matter; the current bar is always included.
@@ -473,11 +477,59 @@ async function runBot(
           // the paper's rule. The new level is persisted so the next cycle
           // starts from it (and the chart shows it).
           const step = manageAdaptive(completedH4(candles, true), window, config, position, { lastBarForming: true });
+
+          // Persist the highest price seen so far (used for trailing-from-peak).
+          const newHighest = position.highest_price != null
+            ? Math.max(position.highest_price, price)
+            : price;
+
+          if (step.partial) {
+            // Partial exit: sell 50%, move stop to breakeven, trail the rest from peak.
+            try {
+              await executeSell(
+                env,
+                bot,
+                account,
+                { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
+                step.exit.reason,
+                dryRun,
+                step.exit.price,
+                undefined,
+                step.partial.ratio,
+              );
+              result.trades += 1;
+              await env.DB.prepare(
+                "UPDATE positions SET partial_exit_done = 1, stop_loss = ?, trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+              )
+                .bind(step.partial.newStop, step.partial.newTrailing, newHighest, position.id)
+                .run();
+              await logEvent(
+                env,
+                "info",
+                `Частичный выход 50% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
+                bot.id,
+              );
+            } catch (error) {
+              await logEvent(
+                env,
+                "error",
+                `Не удалось выполнить частичный выход ${symbol}: ${error instanceof Error ? error.message : error}`,
+                bot.id,
+              );
+            }
+            continue;
+          }
+
           if (step.changed && step.trailing_stop !== null) {
-            await env.DB.prepare("UPDATE positions SET trailing_stop = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-              .bind(step.trailing_stop, position.id)
+            await env.DB.prepare("UPDATE positions SET trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+              .bind(step.trailing_stop, newHighest, position.id)
+              .run();
+          } else if (newHighest !== position.highest_price) {
+            await env.DB.prepare("UPDATE positions SET highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+              .bind(newHighest, position.id)
               .run();
           }
+
           if (step.exit.exit) {
             try {
               await executeSell(
@@ -747,7 +799,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, updated_at, opened_at, bot_id, exchange_account_id
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -840,13 +892,58 @@ async function protectOpenPositions(
     const window = barsSince(candles, Number.isFinite(since) ? since - 60_000 : null);
     if (ownerAdaptive && ownerConfig) {
       const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true });
+      const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
+
+      // Persist the highest price seen so far (used for trailing-from-peak).
+      const price = candles[candles.length - 1]?.close ?? position.avg_price;
+      const newHighest = position.highest_price != null
+        ? Math.max(position.highest_price, price)
+        : price;
+
+      if (step.partial) {
+        try {
+          await executeSell(
+            env,
+            { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` },
+            account,
+            { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
+            step.exit.reason,
+            dryRun,
+            step.exit.price,
+            position.bot_id ?? null,
+            step.partial.ratio,
+          );
+          result.trades += 1;
+          await env.DB.prepare(
+            "UPDATE positions SET partial_exit_done = 1, stop_loss = ?, trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+          )
+            .bind(step.partial.newStop, step.partial.newTrailing, newHighest, position.id)
+            .run();
+          await logEvent(
+            env,
+            "info",
+            `Частичный выход 50% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
+            position.bot_id,
+          );
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error);
+          result.errors.push(`Позиция #${position.id} ${symbol}: ${message}`);
+          await logEvent(env, "error", `Не удалось выполнить частичный выход ${symbol}: ${message}`, position.bot_id);
+        }
+        continue;
+      }
+
       if (step.changed && step.trailing_stop !== null) {
-        await env.DB.prepare("UPDATE positions SET trailing_stop = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
-          .bind(step.trailing_stop, position.id)
+        await env.DB.prepare("UPDATE positions SET trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+          .bind(step.trailing_stop, newHighest, position.id)
+          .run();
+      } else if (newHighest !== position.highest_price) {
+        await env.DB.prepare("UPDATE positions SET highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+          .bind(newHighest, position.id)
           .run();
       }
+
       if (!step.exit.exit) continue;
-      const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
       const bot: BotRef = { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` };
       try {
         await executeSell(
