@@ -13,3 +13,7 @@ node_modules/
 .next/
 dist/
 .DS_Store
+
+# Локальные бэкапы фронтенда: больше лимита GitHub (100 МБ).
+spot-trader-frontend-backup-*.tar.gz
+frontend/spot-trader-frontend-backup-*.tar.gz
