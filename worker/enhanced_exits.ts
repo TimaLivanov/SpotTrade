@@ -370,8 +370,8 @@ export async function technicalAnalysis(candles: Candle[], symbol: string): Prom
   const sma20Values = ema(closes, settings.sma_period_20);
   const sma50Values = ema(closes, settings.sma_period_50);
   
-  const rsi = rsiValues[rsiValues.length - 1];
-  const macd = {
+  const rsiValue = rsiValues[rsiValues.length - 1];
+  const macdValue = {
     signal: macdValues.signal[macdValues.signal.length - 1],
     histogram: macdValues.histogram[macdValues.histogram.length - 1]
   };
@@ -406,14 +406,18 @@ export async function technicalAnalysis(candles: Candle[], symbol: string): Prom
     trend_strength: trendData.strength,
     chart_patterns,
     indicators: {
-      rsi: rsi || 50,
-      macd,
+      rsi: rsiValue || 50,
+      macd: macdValue,
       ema_fast: ema_fast || closes[closes.length - 1],
       ema_slow: ema_slow || closes[closes.length - 1],
       sma_20: sma_20 || closes[closes.length - 1],
       sma_50: sma_50 || closes[closes.length - 1]
     },
-    volume_analysis: volumeAnalysis
+    volume_analysis: {
+      volume_trend: volumeAnalysis.trend,
+      volume_spike: volumeAnalysis.spike,
+      volume_level: volumeAnalysis.level
+    }
   };
 }
 
@@ -600,7 +604,7 @@ export async function calculateTechnicalTarget(
     // 1. Базовый расчет на основе риска
     const riskDistance = entryPrice - stop_loss;
     const baseRewardRisk = Math.max(risk.min_reward_risk_ratio, Math.min(risk.max_reward_risk_ratio, 2.5));
-    const targetByRisk = entryPrice + (riskDistance * baseRewardRisk);
+    const baseRewardDistance = riskDistance * baseRewardRisk;
     
     // 2. Корректировка на основе тренда
     let trendMultiplier = 1.0;
@@ -634,17 +638,18 @@ export async function calculateTechnicalTarget(
       liquidityMultiplier = 0.9; // При низкой ликвидности - ближе
     }
     
-    // Финальный расчет тейк-профита
+    // Финальный расчет тейк-профита: множитель применяется к расстоянию,
+    // а не к цене целиком (иначе +1.2 превращалось в +20 % к цене).
     const finalMultiplier = trendMultiplier * fundamentalMultiplier * volatilityMultiplier * liquidityMultiplier;
-    take_profit = targetByRisk * finalMultiplier;
+    take_profit = entryPrice + baseRewardDistance * finalMultiplier;
     
     // Ограничиваем тейк-профит на основе индикаторов
     if (ta.indicators.rsi > 70 && ta.trend === "bearish") {
       // Если перекупленность и медвежий тренд - консервативнее
-      take_profit = Math.min(take_profit, targetByRisk * 0.9);
+      take_profit = Math.min(take_profit, entryPrice + baseRewardDistance * 0.9);
     } else if (ta.indicators.rsi < 30 && ta.trend === "bullish") {
       // Если перепроданность и бычий тренд - агрессивнее
-      take_profit = Math.max(take_profit, targetByRisk * 1.1);
+      take_profit = Math.max(take_profit, entryPrice + baseRewardDistance * 1.1);
     }
     
     // Формируем объяснение
@@ -657,7 +662,7 @@ export async function calculateTechnicalTarget(
     - Уровни сопротивления: ${ta.resistance.map(r => r.toFixed(6)).join(', ')}
     - RSI: ${ta.indicators.rsi.toFixed(2)}
     - MACD: сигнал ${ta.indicators.macd.signal.toFixed(6)}, гистограмма ${ta.indicators.macd.histogram.toFixed(6)}
-    - Объемы: ${ta.volume_analysis.trend}, уровень ${ta.volume_analysis.level}
+    - Объемы: ${ta.volume_analysis.volume_trend}, уровень ${ta.volume_analysis.volume_level}
     - Фундаментальный настрой: ${fa.sentiment}
     - Влияние новостей: ${fa.news_impact.toFixed(2)}
     - Рыночный режим: ${fa.market_regime}

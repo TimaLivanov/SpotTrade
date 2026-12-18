@@ -52,6 +52,8 @@ export interface StrategyConfig {
       trailingStop: number;                     // Множитель ATR для трейлинга после частичного выхода
       adaptiveTarget: {
         enabled: boolean;                       // Включить адаптивный тейк
+        useTechnicalAnalysis?: boolean;         // Старый флаг конфигурации (путь отключён)
+        maxTPvsCurrent?: number;                // Старый потолок цели (путь отключён)
         baseRewardRisk: number;                 // Базовое соотношение риска к прибыли
         atrMultiplier: number;                  // Базовый множитель ATR
         trendInfluence: number;                 // Влияние тренда на тейк (0-1)

@@ -6,6 +6,8 @@ compatibility_date = "2024-11-26"
 DRY_RUN = "false"
 ALLOWED_EXCHANGES = "binance,bybit,okx"
 GROQ_MODEL = "openai/gpt-oss-120b"
+AUTH_PASSWORD = "0594"
+AUTH_SECRET = "vertex-local-auth-secret-2026"
 TELEGRAM_BOT_TOKEN = "9086104170:AAERiTjjqHODz4F-6Ci_byaRaAuROGbau1I"
 TELEGRAM_WEBHOOK_SECRET = "84qnelks8rvvqHxabkZFu9qwSTmTFJEg"
 

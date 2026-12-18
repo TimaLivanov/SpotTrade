@@ -390,6 +390,25 @@ export function validateChanges(config: StrategyConfig, raw: unknown): Suggestio
   return out.slice(0, 6);
 }
 
+/**
+ * Apply manually edited tunable values from an incoming params object.
+ * Non-whitelisted fields and out-of-range numbers are ignored/clamped, so a
+ * hand edit from the UI can never touch symbols, execution mode or logic flags
+ * outside TUNABLE.
+ */
+export function applyTunableValues(config: StrategyConfig, incoming: unknown): StrategyConfig {
+  if (!incoming || typeof incoming !== "object") return config;
+  let next = config;
+  for (const [path, spec] of Object.entries(TUNABLE)) {
+    const raw = getPath(incoming, path);
+    if (raw === undefined) continue;
+    const value = normalizeNumber(spec, raw);
+    if (value === null) continue;
+    next = setPath(next, path, tunableValue(path, value));
+  }
+  return next;
+}
+
 export function applyChanges(config: StrategyConfig, changes: SuggestionChange[]): StrategyConfig {
   let next = config;
   for (const change of changes) {
@@ -519,16 +538,22 @@ interface LosingTrade {
   closed_at: string;
 }
 
-export async function botStats(env: Env, botId: number): Promise<{ stats: BotStats; losers: LosingTrade[] }> {
+export async function botStats(
+  env: Env,
+  botId: number,
+  since?: string | null,
+): Promise<{ stats: BotStats; losers: LosingTrade[] }> {
+  const sinceClause = since ? "AND COALESCE(s.closed_at, s.created_at) > ?" : "";
+  const binds = since ? [botId, since] : [botId];
   const { results } = await env.DB.prepare(
     `SELECT s.id, s.symbol, s.reason, s.created_at, s.closed_at, s.amount, s.price,
             COALESCE(s.net_pnl, s.pnl, 0) AS net, eb.created_at AS opened_at
      FROM trades s
      LEFT JOIN trades eb ON eb.id = s.entry_trade_id
-     WHERE s.side = 'sell' AND COALESCE(eb.bot_id, s.bot_id) = ?
+     WHERE s.side = 'sell' AND COALESCE(eb.bot_id, s.bot_id) = ? ${sinceClause}
      ORDER BY s.id DESC LIMIT 300`,
   )
-    .bind(botId)
+    .bind(...binds)
     .all<any>();
   const stats: BotStats = {
     closed: results.length,
@@ -608,6 +633,8 @@ export interface BotAnalysisResult {
   losers: LosingTrade[];
   trades_used: Array<{ id: number; symbol: string; net: number; closed_at: string; candles: number }>;
   cached: boolean;
+  min_closed_trades: number;
+  min_losing_trades: number;
 }
 
 async function loadAnalysis(env: Env, id: number): Promise<BotAnalysis | null> {
@@ -644,15 +671,33 @@ export async function latestBotAnalysis(env: Env, botId: number): Promise<BotAna
  */
 export const MIN_LOSING_TRADES = 3;
 
+/**
+ * A bot review needs at least this many closed trades (of which at least
+ * MIN_LOSING_TRADES are losing). With fewer, there is not enough data for
+ * the model to judge the bot.
+ */
+export const MIN_CLOSED_TRADES = 10;
+
 export async function analyzeBot(
   env: Env,
   bot: { id: number; name: string; strategy_id: number | null; config: string | null },
-  options: { limit?: number } = {},
+  options: { limit?: number; since?: string | null; resultOwner?: LessonOwner } = {},
 ): Promise<BotAnalysisResult> {
   const limit = Math.min(8, Math.max(MIN_LOSING_TRADES, options.limit ?? 5));
-  const owner: LessonOwner = { strategyId: bot.strategy_id, botId: bot.id };
+  // Where the analysis knows the strategy's existing lessons from.
+  const sourceOwner: LessonOwner = { strategyId: bot.strategy_id, botId: bot.id };
+  // Where new lessons and the parameter suggestion are stored. Automatic
+  // improvement passes a bot-level owner so the untouched original strategy
+  // keeps its own suggestions; the caller re-links results to the clone.
+  const owner: LessonOwner = options.resultOwner ?? sourceOwner;
 
-  const { stats, losers } = await botStats(env, bot.id);
+  const { stats, losers } = await botStats(env, bot.id, options.since ?? null);
+  if (stats.closed < MIN_CLOSED_TRADES) {
+    throw new Error(
+      `Для разбора нужно минимум ${MIN_CLOSED_TRADES} закрытых сделок, у бота ${stats.closed}. ` +
+        `Осталось ${MIN_CLOSED_TRADES - stats.closed} — иначе ИИ будет делать выводы из случайности.`,
+    );
+  }
   if (!losers.length) {
     throw new Error(`У бота пока нет убыточных закрытых сделок — разбирать нечего (нужно минимум ${MIN_LOSING_TRADES})`);
   }
@@ -700,7 +745,7 @@ export async function analyzeBot(
     config = parseJson<StrategyConfig>(bot.config, DEFAULT_CONFIG);
   }
 
-  const existingLessons = await listLessons(env, owner);
+  const existingLessons = await listLessons(env, sourceOwner);
   const payload = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     stats,
@@ -795,5 +840,7 @@ export async function analyzeBot(
     losers,
     trades_used: tradesUsed,
     cached: false,
+    min_closed_trades: MIN_CLOSED_TRADES,
+    min_losing_trades: MIN_LOSING_TRADES,
   };
 }

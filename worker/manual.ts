@@ -1,6 +1,7 @@
 import { getTradingMode, logEvent } from "./db";
 import { executeSell, resolveEntryTrade } from "./execution";
 import {
+  cachedCandles,
   fetchBalance,
   fetchCandles,
   fetchPrice,
@@ -149,7 +150,7 @@ export async function executeManualTrade(
     }
 
     const existing = await env.DB.prepare(
-      "SELECT id, amount, avg_price, entry_trade_id FROM positions WHERE exchange_account_id = ? AND symbol = ?",
+      "SELECT id, amount, avg_price, entry_trade_id FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id IS NULL",
     )
       .bind(account.id, symbol)
       .first<{ id: number; amount: number; avg_price: number; entry_trade_id: number | null }>();
@@ -163,14 +164,15 @@ export async function executeManualTrade(
         .bind(newAmount, avg, input.stop_loss ?? null, input.take_profit ?? null, entryTradeId, existing.id)
         .run();
     } else if (existing) {
+      // Reopen a closed row: the partial-exit state belongs to the old trade.
       await env.DB.prepare(
-        "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, entry_trade_id = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       )
         .bind(amount, price, input.stop_loss ?? null, input.take_profit ?? null, entryTradeId, existing.id)
         .run();
     } else {
       await env.DB.prepare(
-        "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, entry_trade_id, status) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, 'open')",
+        "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, entry_trade_id, partial_exit_done, highest_price, status) VALUES (NULL, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'open')",
       )
         .bind(account.id, symbol, amount, price, input.stop_loss ?? null, input.take_profit ?? null, entryTradeId)
         .run();
@@ -211,7 +213,7 @@ export async function executeManualTrade(
   }
 
   const position = await env.DB.prepare(
-    "SELECT id, amount, avg_price, stop_loss, take_profit, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0",
+    "SELECT id, amount, avg_price, stop_loss, take_profit, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id IS NULL AND status = 'open' AND amount > 0",
   )
     .bind(account.id, symbol)
     .first<{ id: number; amount: number; avg_price: number; stop_loss: number | null; take_profit: number | null; opened_at: string | null }>();
@@ -233,7 +235,7 @@ export async function executeManualTrade(
     fee = order.fee || 0;
     orderId = order.id;
   }
-  const entry = await resolveEntryTrade(env, account.id, symbol, position.id);
+  const entry = await resolveEntryTrade(env, account.id, symbol, position.id, null);
   const entryFee = entry?.fee ?? 0;
   const grossPnl = (price - position.avg_price) * amount;
   const pnl = grossPnl - fee;
@@ -338,10 +340,14 @@ async function manualProtectiveLevels(
   } catch {
     // No candles → percentage-based levels below.
   }
-  const levels = protectiveLevels(candles, DEFAULT_CONFIG, price, {}, undefined, {
-    stop_loss: stopOk ? stop : null,
-    take_profit: targetOk ? target : null,
-  });
+  const levels = await protectiveLevels(
+    candles,
+    DEFAULT_CONFIG,
+    price,
+    { stop_loss: stopOk ? stop : null, take_profit: targetOk ? target : null },
+    env,
+    symbol,
+  );
   return { stop_loss: levels.stop_loss, take_profit: levels.take_profit };
 }
 
@@ -354,7 +360,7 @@ export async function closePositionManually(
   positionId: number,
 ): Promise<{ trade_id: number; symbol: string; amount: number; price: number; pnl: number; net_pnl: number; mode: "demo" | "live" }> {
   const position = await env.DB.prepare(
-    `SELECT p.id, p.symbol, p.amount, p.avg_price, p.exchange_account_id, p.bot_id, p.stop_loss, p.take_profit
+    `SELECT p.id, p.symbol, p.amount, p.avg_price, p.exchange_account_id, p.bot_id, p.stop_loss, p.take_profit, p.entry_trade_id
      FROM positions p WHERE p.id = ? AND p.status = 'open' AND p.amount > 0`,
   )
     .bind(positionId)
@@ -367,6 +373,7 @@ export async function closePositionManually(
       bot_id: number | null;
       stop_loss: number | null;
       take_profit: number | null;
+      entry_trade_id: number | null;
     }>();
   if (!position) throw new Error("Открытая позиция не найдена");
 
@@ -375,15 +382,43 @@ export async function closePositionManually(
     .first<ExchangeAccount>();
   if (!account) throw new Error("Биржевой аккаунт позиции не найден");
 
+  // The position's own mode decides, not the current global setting: a paper
+  // position must never turn into a real market sell just because the account
+  // was switched to live. Fall back to the global mode for legacy rows that
+  // have no entry trade.
   const mode = await getTradingMode(env);
-  const dryRun = mode.effective === "demo";
+  let dryRun = mode.effective === "demo";
+  if (position.entry_trade_id && !mode.env_forced) {
+    const entry = await env.DB.prepare("SELECT mode FROM trades WHERE id = ?")
+      .bind(position.entry_trade_id)
+      .first<{ mode: string | null }>();
+    if (entry?.mode) dryRun = entry.mode !== "live";
+  }
   // A manual position has no bot: the sell must keep bot_id NULL (bot 0 does not exist).
   const bot: BotRef = { id: position.bot_id ?? 0, name: position.bot_id ? `Бот #${position.bot_id}` : "Вручную" };
   const botIdForTrade = position.bot_id ?? null;
 
   // The position row is what executeSell closes; it needs the id, symbol, amount and entry.
   const before = await env.DB.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM trades").first<{ id: number }>();
-  await executeSell(env, bot, account, position, "Закрыта вручную", dryRun, undefined, botIdForTrade);
+
+  // A manual click must not die just because both market-data venues are in a
+  // short pause: fall back to the latest cached candle close (works for demo
+  // and still lets live orders execute — the exchange order price overrides).
+  let fillPrice: number | undefined;
+  try {
+    fillPrice = await fetchPrice(account.exchange, position.symbol);
+  } catch (cause) {
+    for (const timeframe of ["1h", "15m", "4h", "1d"]) {
+      const bars = await cachedCandles(env, position.symbol, timeframe, 2).catch(() => null);
+      const close = bars?.[bars.length - 1]?.close;
+      if (close && close > 0) {
+        fillPrice = close;
+        break;
+      }
+    }
+    if (!fillPrice) throw cause;
+  }
+  await executeSell(env, bot, account, position, "Закрыта вручную", dryRun, fillPrice, botIdForTrade);
   const sell = await env.DB.prepare(
     "SELECT id, price, amount, pnl, net_pnl FROM trades WHERE side = 'sell' AND id > ? AND symbol = ? AND exchange_account_id = ? ORDER BY id DESC LIMIT 1",
   )

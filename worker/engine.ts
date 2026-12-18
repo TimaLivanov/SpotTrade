@@ -14,7 +14,7 @@ import {
 import { executeBuy, executeSell } from "./execution";
 import { evaluateRisk } from "./risk";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
-import { barsSince, decideExit } from "./exits";
+import { barsSince, manageClassic, type ExitDecision } from "./exits";
 import { approvedMessage, notify, tradeErrorMessage } from "./notify";
 import type { BotRow, Candle, Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 import { mergeConfig } from "./types";
@@ -67,7 +67,7 @@ interface OpenPositionRow {
   take_profit: number | null;
   /** AdaptiveTrend: the ATR trailing level; null for classic positions. */
   trailing_stop: number | null;
-  /** 1 when the 50% partial exit already fired. */
+  /** 1 when the partial exit already fired (Classic 60% / Adaptive 80%). */
   partial_exit_done: number | null;
   /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
   highest_price: number | null;
@@ -86,7 +86,115 @@ function protectOnlyConfig(): StrategyConfig {
   const cfg = mergeConfig(null);
   cfg.indicators.rsi.enabled = false;
   cfg.exit.emaCrossDown = false;
+  // A manual position has no strategy: its stop/target are closed in full,
+  // never partially banked by the strategy's double-exit rule.
+  cfg.exit.doubleExit.enabled = false;
   return cfg;
+}
+
+interface ManagedPosition {
+  id: number;
+  symbol: string;
+  amount: number;
+  avg_price: number;
+  stop_loss: number | null;
+  take_profit: number | null;
+  trailing_stop: number | null;
+  partial_exit_done: number | null;
+  highest_price: number | null;
+  updated_at: string | null;
+  opened_at: string | null;
+  bot_id: number | null;
+}
+
+/**
+ * Run the Classic exit state machine for one open position: partial fill at
+ * the first target of doubleExit, breakeven + ATR trailing for the runner,
+ * close-confirmed stop, normal target and indicator exits. Persists the
+ * levels and executes the sell; returns what happened so callers can count
+ * trades and report errors without duplicating the logic.
+ */
+async function runClassicPosition(
+  env: Env,
+  bot: BotRef,
+  account: ExchangeAccount,
+  position: ManagedPosition,
+  config: StrategyConfig,
+  candles: Candle[],
+  window: Candle[],
+  dryRun: boolean,
+): Promise<{ traded: boolean; partial: boolean; exit: ExitDecision | null; error?: string }> {
+  const symbol = toCanonicalSymbol(position.symbol);
+  const step = manageClassic(candles, window, config, position);
+  const botIdOverride = position.bot_id ?? null;
+  if (step.partial) {
+    try {
+      await executeSell(
+        env,
+        bot,
+        account,
+        { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
+        step.exit.reason,
+        dryRun,
+        step.exit.price,
+        botIdOverride,
+        step.partial.ratio,
+      );
+      await env.DB.prepare(
+        "UPDATE positions SET partial_exit_done = 1, stop_loss = ?, trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      )
+        .bind(step.partial.newStop, step.partial.newTrailing, step.partial.highest, position.id)
+        .run();
+      await logEvent(
+        env,
+        "info",
+        `Частичный выход ${Math.round(step.partial.ratio * 100)}% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop} (трейлинг ${step.partial.newTrailing})`,
+        position.bot_id,
+      );
+      return { traded: true, partial: true, exit: step.exit };
+    } catch (error) {
+      return {
+        traded: false,
+        partial: true,
+        exit: step.exit,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+  }
+
+  if (step.changed && step.stop_loss !== null) {
+    await env.DB.prepare(
+      "UPDATE positions SET stop_loss = ?, trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+    )
+      .bind(step.stop_loss, step.trailing_stop, step.highest_price, position.id)
+      .run();
+  } else if (step.highestChanged && step.highest_price !== null) {
+    await env.DB.prepare("UPDATE positions SET highest_price = ? WHERE id = ?")
+      .bind(step.highest_price, position.id)
+      .run();
+  }
+
+  if (!step.exit.exit) return { traded: false, partial: false, exit: null };
+  try {
+    await executeSell(
+      env,
+      bot,
+      account,
+      { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
+      step.exit.reason,
+      dryRun,
+      step.exit.price,
+      botIdOverride,
+    );
+    return { traded: true, partial: false, exit: step.exit };
+  } catch (error) {
+    return {
+      traded: false,
+      partial: false,
+      exit: step.exit,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
 }
 
 export async function resolveBotConfig(env: Env, bot: BotRow): Promise<StrategyConfig> {
@@ -173,10 +281,14 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
   // on the entry timeframe. The 4h direction is derived from these same bars
   // (aggregateCandles), so the linkage costs no extra exchange request.
   // AdaptiveTrend bots also need BTC/USDT on the same venue (the benchmark for
-  // the 4h direction) and DAILY bars of every coin plus BTC: relative strength
-  // and the market regime are 30/60-day ideas, and 60 daily bars are one
-  // cached request per half hour where 1440 hourly bars would be five pages.
+  // the 4h direction). Daily bars (relative strength, regime — 30/60-day
+  // ideas) are fetched only for BTC and for coins with open positions: for
+  // other coins a missing daily reading only skips their filters this cycle.
   const btc = toCanonicalSymbol("BTC/USDT");
+  const { results: openPositionRows } = await env.DB.prepare(
+    "SELECT symbol FROM positions WHERE status = 'open' AND amount > 0",
+  ).all<{ symbol: string }>();
+  const openPositionSymbols = new Set(openPositionRows.map((row) => toCanonicalSymbol(row.symbol)));
   // Two queues, not one: the entry timeframe is what every bot decides on and
   // what every open position's stop is watched on, so it is fetched first.
   // Daily bars (relative strength, regime) come after, with whatever budget is
@@ -195,7 +307,9 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     if (adaptive && !plan.symbols.includes(btc)) plan.contextSymbols = [btc];
     for (const symbol of [...plan.symbols, ...(plan.contextSymbols ?? [])]) {
       queue(plan.account.exchange, symbol, ENTRY_TIMEFRAME, plan.bot.id);
-      if (adaptive) queue(plan.account.exchange, symbol, DAILY_TIMEFRAME, plan.bot.id);
+      if (adaptive && (symbol === btc || openPositionSymbols.has(symbol))) {
+        queue(plan.account.exchange, symbol, DAILY_TIMEFRAME, plan.bot.id);
+      }
     }
   }
   // BTC's daily bars are the benchmark for relative strength and the market
@@ -359,6 +473,16 @@ function decisionText(
   }
 }
 
+/** Risk-filter refusals that are part of normal trading and must not ping Telegram. */
+function isRoutineRiskRejection(reason: string): boolean {
+  return (
+    /ниже минимума/i.test(reason) ||
+    /лимит открытых позиций/i.test(reason) ||
+    /Слишком маленький размер/i.test(reason) ||
+    /Торговля выключена/i.test(reason)
+  );
+}
+
 /**
  * The AI's own scorecard for one bot: how its approved trades ended and how
  * many of the setups it rejected went up anyway. One query per bot per cycle,
@@ -463,10 +587,10 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
-        .bind(account.id, symbol)
-        .first<{ id: number; amount: number; avg_price: number; stop_loss: number | null; take_profit: number | null; trailing_stop: number | null; partial_exit_done: number | null; highest_price: number | null; updated_at: string | null; opened_at: string | null }>();
+        .bind(account.id, symbol, bot.id)
+        .first<ManagedPosition>();
 
       if (position) {
         // Only bars since the last check matter; the current bar is always included.
@@ -476,7 +600,7 @@ async function runBot(
           // Exit check on every 1h close, ratchet on every completed 4h bar —
           // the paper's rule. The new level is persisted so the next cycle
           // starts from it (and the chart shows it).
-          const step = manageAdaptive(completedH4(candles, true), window, config, position, { lastBarForming: true });
+          const step = manageAdaptive(completedH4(candles, true), window, config, position, { lastBarForming: true, levelChangedAt: position.updated_at });
 
           // Persist the highest price seen so far (used for trailing-from-peak).
           const newHighest = position.highest_price != null
@@ -484,7 +608,7 @@ async function runBot(
             : price;
 
           if (step.partial) {
-            // Partial exit: sell 50%, move stop to breakeven, trail the rest from peak.
+            // Partial exit: sell 80%, move stop to breakeven, trail the rest from peak.
             try {
               await executeSell(
                 env,
@@ -506,7 +630,7 @@ async function runBot(
               await logEvent(
                 env,
                 "info",
-                `Частичный выход 50% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
+                `Частичный выход ${Math.round(step.partial.ratio * 100)}% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
                 bot.id,
               );
             } catch (error) {
@@ -525,7 +649,9 @@ async function runBot(
               .bind(step.trailing_stop, newHighest, position.id)
               .run();
           } else if (newHighest !== position.highest_price) {
-            await env.DB.prepare("UPDATE positions SET highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+            // Highest price only: keep updated_at as "when the stop last moved"
+            // so the next scan knows which bar the fresh level started in.
+            await env.DB.prepare("UPDATE positions SET highest_price = ? WHERE id = ?")
               .bind(newHighest, position.id)
               .run();
           }
@@ -553,30 +679,13 @@ async function runBot(
           }
           continue;
         }
-        const exit = decideExit(window, config, position);
-        if (exit.exit) {
-          // Exits (SL/TP) stay active even when new entries are disabled: protecting capital comes first.
-          try {
-            await executeSell(
-              env,
-              bot,
-              account,
-              { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
-              exit.reason,
-              dryRun,
-              exit.price,
-              bot.id ?? null,
-              exit.partial_exit_ratio,
-            );
-            result.trades += 1;
-          } catch (error) {
-            await logEvent(
-              env,
-              "error",
-              `Не удалось продать ${symbol}: ${error instanceof Error ? error.message : error}`,
-              bot.id,
-            );
-          }
+        // Exits (SL/TP) stay active even when new entries are disabled:
+        // protecting capital comes first. Classic doubleExit is handled here:
+        // first target = partial fill + breakeven/ATR trailing on the runner.
+        const handled = await runClassicPosition(env, bot, account, { ...position, symbol }, config, candles, window, dryRun);
+        if (handled.traded) result.trades += 1;
+        if (handled.error) {
+          await logEvent(env, "error", `Не удалось продать ${symbol}: ${handled.error}`, bot.id);
         }
         continue;
       }
@@ -589,7 +698,7 @@ async function runBot(
             lastBarForming: true,
             now: Date.now(),
           })
-        : evaluateEntry(symbol, candles, config, trendFor(symbol));
+        : await evaluateEntry(symbol, candles, config, trendFor(symbol), env);
       if (!evaluation.signal) continue;
       const sizeFactor = adaptive ? Number(evaluation.signal.size_factor ?? 1) : 1;
 
@@ -672,12 +781,17 @@ async function runBot(
         if (!risk.approved) {
           status = "rejected";
           rejection = risk.reason;
-          await notify(
-            env,
-            "errors",
-            tradeErrorMessage({ botName: bot.name, symbol, stage: "signal", message: risk.reason }),
-            bot.id,
-          );
+          // Everyday filter rules (confidence threshold, position cap, tiny
+          // size) are recorded on the signal, not sent to Telegram as an
+          // "error". Only real operational failures deserve a notification.
+          if (!isRoutineRiskRejection(risk.reason)) {
+            await notify(
+              env,
+              "errors",
+              tradeErrorMessage({ botName: bot.name, symbol, stage: "signal", message: risk.reason }),
+              bot.id,
+            );
+          }
         } else if (config.execution.mode === "signal") {
           status = "signal_only";
         } else {
@@ -808,9 +922,15 @@ async function protectOpenPositions(
   const accounts = new Map<number, ExchangeAccount>();
   for (const plan of plans) {
     accounts.set(plan.account.id, plan.account);
-    for (const symbol of plan.symbols) covered.add(`${plan.account.id}|${symbol}`);
+    for (const symbol of plan.symbols) {
+      // Cover only the position this bot actually owns: another bot scanning
+      // the same symbol must not hide the owner's position from protection.
+      covered.add(`${plan.bot.id}|${plan.account.id}|${symbol}`);
+    }
   }
-  const orphans = positions.filter((p) => !covered.has(`${p.exchange_account_id}|${p.symbol}`));
+  const orphans = positions.filter(
+    (p) => !covered.has(`${p.bot_id ?? 0}|${p.exchange_account_id}|${p.symbol}`),
+  );
   if (!orphans.length) return;
 
   // Accounts of positions whose bots are all stopped are not in any plan.
@@ -891,7 +1011,7 @@ async function protectOpenPositions(
     const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
     const window = barsSince(candles, Number.isFinite(since) ? since - 60_000 : null);
     if (ownerAdaptive && ownerConfig) {
-      const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true });
+      const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
       const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
 
       // Persist the highest price seen so far (used for trailing-from-peak).
@@ -922,7 +1042,7 @@ async function protectOpenPositions(
           await logEvent(
             env,
             "info",
-            `Частичный выход 50% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
+            `Частичный выход ${Math.round(step.partial.ratio * 100)}% ${symbol} @ ${step.exit.price}, стоп перенесён на безубыток ${step.partial.newStop}`,
             position.bot_id,
           );
         } catch (error) {
@@ -938,7 +1058,8 @@ async function protectOpenPositions(
           .bind(step.trailing_stop, newHighest, position.id)
           .run();
       } else if (newHighest !== position.highest_price) {
-        await env.DB.prepare("UPDATE positions SET highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        // Highest price only: keep updated_at as "when the stop last moved".
+        await env.DB.prepare("UPDATE positions SET highest_price = ? WHERE id = ?")
           .bind(newHighest, position.id)
           .run();
       }
@@ -970,37 +1091,29 @@ async function protectOpenPositions(
       }
       continue;
     }
-    const exit = decideExit(window, protectOnly, position);
-    if (!exit.exit) continue;
-
     const botConfig = position.bot_id ? botConfigs.get(position.bot_id) : undefined;
     const dryRun = globalMode === "demo" || (botConfig ? botConfig.execution.mode !== "live" : false);
     const bot: BotRef = {
       id: position.bot_id ?? 0,
       name: position.bot_id ? botNames.get(position.bot_id) || `Бот #${position.bot_id}` : "Вручную",
     };
-    try {
-      await executeSell(
-        env,
-        bot,
-        account,
-        { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
-        exit.reason,
-        dryRun,
-        exit.price,
-        position.bot_id ?? null,
-      );
+    // Orphans are managed as SL/TP only (manual-style), never the strategy's
+    // partial-exit rule; protectOnlyConfig disables doubleExit for them.
+    const handled = await runClassicPosition(env, bot, account, position, protectOnly, candles, window, dryRun);
+    if (handled.traded) {
       result.trades += 1;
-      await logEvent(
-        env,
-        "info",
-        `Защитный выход по ${symbol}: ${exit.reason} — позиция #${position.id} не входила в список ни одного запущенного бота`,
-        position.bot_id,
-      );
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      result.errors.push(`Позиция #${position.id} ${symbol}: ${message}`);
-      await logEvent(env, "error", `Не удалось продать ${symbol} по защитному выходу: ${message}`, position.bot_id);
+      if (!handled.partial) {
+        await logEvent(
+          env,
+          "info",
+          `Защитный выход по ${symbol}: ${handled.exit?.reason ?? ""} — позиция #${position.id} не входила в список ни одного запущенного бота`,
+          position.bot_id,
+        );
+      }
+    }
+    if (handled.error) {
+      result.errors.push(`Позиция #${position.id} ${symbol}: ${handled.error}`);
+      await logEvent(env, "error", `Не удалось продать ${symbol} по защитному выходу: ${handled.error}`, position.bot_id);
     }
   }
 }

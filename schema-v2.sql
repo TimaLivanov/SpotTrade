@@ -49,9 +49,12 @@ CREATE TABLE IF NOT EXISTS positions (
   take_profit REAL,
   status TEXT NOT NULL DEFAULT 'open',
   opened_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP,
-  UNIQUE (exchange_account_id, symbol)
+  updated_at DATETIME DEFAULT CURRENT_TIMESTAMP
 );
+-- One position per owner (bot or manual), account and symbol. Two bots on the
+-- same account trading the same coin must never merge their positions.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_positions_owner_symbol
+  ON positions (COALESCE(bot_id, 0), exchange_account_id, symbol);
 
 CREATE TABLE IF NOT EXISTS signals (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

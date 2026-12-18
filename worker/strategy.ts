@@ -1,7 +1,7 @@
 import { atrEma, bollinger, ema, last, macd, prev, relativeStrength, roc, rsi, trailingStop, volumeRatio, volatilityBreakout, volumeSpike, multiTimeframeTrend } from "./indicators";
-import { type ExitDecision, protectiveLevels, roundPrice } from "./exits";
-import { aggregateCandles, completedH4, ENTRY_TIMEFRAME, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
-import type { Candle, StrategyConfig, TradeSignal } from "./types";
+import { type ExitDecision, MAX_TP_PCT, MIN_RR, protectiveLevels, roundPrice } from "./exits";
+import { aggregateCandles, ENTRY_TIMEFRAME, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
+import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 
 export interface Evaluation {
   signal: TradeSignal | null;
@@ -83,7 +83,8 @@ export async function evaluateEntry(
   candles: Candle[],
   config: StrategyConfig,
   higher?: TrendReading | null,
-): Evaluation {
+  env?: Env,
+): Promise<Evaluation> {
   const closes = candles.map((c) => c.close);
   const price = closes[closes.length - 1];
   const features: Record<string, unknown> = { price };
@@ -330,7 +331,8 @@ function fmtPct(value: number | null): string {
 
 // ---------------------------------------------------------------------------
 // AdaptiveTrend (arXiv 2602.11708) — momentum entry on the direction timeframe
-// with an ATR trailing stop and no fixed target.
+// with an ATR trailing stop and a fixed backstop target (80 % is booked at
+// +1×ATR, the rest is held on the trailing stop towards the target).
 //
 // The paper's bar is 6h; ours is the 4h bar the engine already aggregates from
 // 1h. Everything the strategy decides happens on COMPLETED 4h bars (the last
@@ -436,6 +438,18 @@ export function evaluateAdaptiveEntry(
   const price = candles[candles.length - 1]?.close ?? 0;
   features.price = price;
   if (!(price > 0) || candles.length < 60) return none("Мало данных");
+
+  // Indicator context for the AI filter's red-flag checks (EMA stretch, RSI).
+  // Informational only: Adaptive's own entry rule does not read these.
+  const closes1h = candles.map((c) => c.close);
+  if (config.indicators.ema.enabled) {
+    const fastEma = last(ema(closes1h, config.indicators.ema.fast));
+    const slowEma = last(ema(closes1h, config.indicators.ema.slow));
+    if (fastEma !== null) features.emaFast = round(fastEma);
+    if (slowEma !== null) features.emaSlow = round(slowEma);
+  }
+  const rsiNow = last(rsi(closes1h, config.indicators.rsi.period));
+  if (rsiNow !== null) features.rsi = round(rsiNow, 1);
 
   // The paper decides on its bar's close. Ours is the 4h bar: a setup is
   // evaluated only when the last CLOSED 1h bar completes a 4h bucket, so a
@@ -560,9 +574,28 @@ export function evaluateAdaptiveEntry(
   // stop_loss is the hard stop when there is one, else the trailing stop's
   // starting level — the one number the chart and the Telegram card show.
   const stop = hardStop !== null ? hardStop : trailing;
-  const stopPct = ((price - trailing) / price) * 100;
+  // Report the risk of the stop that is actually placed. The trailing level
+  // (atrMult × ATR) can be several times wider than the hard stop, and feeding
+  // that distance to the AI filter made it reject valid setups as bad_rr.
+  const stopPct = ((price - stop) / price) * 100;
+
+  // Fixed target for the adaptive trade. The partial exit at +1×ATR books 80 %
+  // of the position; this target is the backstop for the rest (and for a bar
+  // that jumps over +1×ATR before the partial exit ever runs). The distance is
+  // the initial risk (initialStopMult × ATR) times MIN_RR, never tighter than
+  // the 1×ATR partial level and never wider than MAX_TP_PCT — the same band
+  // protectiveLevels enforces. An explicit takeProfitPct in the config wins.
+  const configuredTpPct = Number(config.exit.takeProfitPct) || 0;
+  const riskAtr = p.initialStopMult > 0 ? p.initialStopMult : p.atrMult;
+  const rawTarget = configuredTpPct > 0
+    ? price * (1 + configuredTpPct / 100)
+    : price + riskAtr * atr4h * MIN_RR;
+  const targetPrice = roundPrice(
+    Math.min(Math.max(rawTarget, price + atr4h), price * (1 + MAX_TP_PCT / 100)),
+  );
+
   features.stop_pct = round(stopPct, 2);
-  features.target_pct = round(stopPct * p.atrMult, 2); // the trailing stop's typical reach, for the honest score
+  features.target_pct = round(((targetPrice - price) / price) * 100, 2);
 
   // Honest confidence: how strong the momentum is, whether it just turned,
   // how the coin fares against BTC, and the regime.
@@ -590,7 +623,7 @@ export function evaluateAdaptiveEntry(
       side: "buy",
       entry: price,
       stop_loss: roundPrice(stop),
-      take_profit: null,
+      take_profit: targetPrice,
       trailing_stop: trailingRounded,
       size_factor: sizeFactor,
       confidence,
@@ -605,12 +638,16 @@ export interface AdaptivePosition {
   avg_price: number;
   /** Hard stop for the first bars (only when initialStopMult > 0). */
   stop_loss: number | null;
+  /** Fixed backstop target set at entry. */
+  take_profit?: number | null;
   /** Current trailing level; null until the first ratchet (then = the entry level). */
   trailing_stop: number | null;
-  /** 1 when the 50% partial exit already fired. */
+  /** 1 when the partial exit already fired (80% of the position). */
   partial_exit_done: number | null;
   /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
   highest_price: number | null;
+  /** Entry time; the entry bar's high may have happened before the buy. */
+  opened_at?: string | number | null;
 }
 
 export interface AdaptiveStep {
@@ -642,13 +679,21 @@ export interface AdaptiveStep {
  * Its low already counts for the hard stop — a real stop order would have
  * filled — but its close is not final, so it neither triggers the trailing
  * stop nor closes a 4h bucket. The next cycle sees it as a closed bar.
+ *
+ * `opts.levelChangedAt` (live engine): when the stop was last moved (new entry,
+ * partial exit or ratchet). The bar that was open at that moment also contains
+ * price action from before the new level existed, so its low must not trigger
+ * the fresh stop; only its close is used. Bars that had already closed before
+ * the move are skipped entirely. Without this a partial exit at +1×ATR moved
+ * the stop to breakeven and the SAME bar's earlier low closed the remainder
+ * seconds later at zero.
  */
 export function manageAdaptive(
   h4Completed: Candle[],
   window: Candle[],
   config: StrategyConfig,
   position: AdaptivePosition,
-  opts: { lastBarForming?: boolean } = {},
+  opts: { lastBarForming?: boolean; levelChangedAt?: string | number | null } = {},
 ): AdaptiveStep {
   const p = config.indicators.adaptive;
   const lastBar = window[window.length - 1];
@@ -667,37 +712,61 @@ export function manageAdaptive(
   const atr4h = atrSeries.length ? atrSeries[atrSeries.length - 1] : null;
   const partialDone = Number(position.partial_exit_done ?? 0) === 1;
   const highest = position.highest_price ?? null;
+  const entryMs = position.opened_at == null
+    ? NaN
+    : typeof position.opened_at === "number"
+      ? position.opened_at
+      : Date.parse(String(position.opened_at).replace(" ", "T") + "Z");
+
+  const levelChangedMs = typeof opts.levelChangedAt === "number"
+    ? opts.levelChangedAt
+    : opts.levelChangedAt
+      ? Date.parse(String(opts.levelChangedAt).replace(" ", "T") + "Z")
+      : NaN;
+  const hasLevelChange = Number.isFinite(levelChangedMs);
 
   // ------------------------------------------------------------------
   // 1. ЧАСТИЧНЫЙ ВЫХОД (Вариант Б).
-  //    При росте на +1×ATR от входа продаём 50% позиции, переносим стоп
-  //    на безубыток, оставшуюся половину держим на трейлинге от пика.
+  //    При росте на +1×ATR от входа продаём 80% позиции, переносим стоп
+  //    на безубыток, оставшиеся 20% держим на трейлинге от пика.
+  //    Доля первого выхода — 80%: остаток после такого выхода почти
+  //    всегда возвращался к нулю, поэтому фиксируем большую часть прибыли сразу.
   // ------------------------------------------------------------------
   if (!partialDone && atr4h && atr4h > 0 && price >= entry + atr4h) {
     const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
     return {
       exit: {
         exit: true,
-        reason: `Частичный выход 50%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
+        reason: `Частичный выход 80%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
         price,
         kind: "target",
-        partial_exit_ratio: 0.5,
+        partial_exit_ratio: 0.8,
       },
       trailing_stop: newTrailing,
       changed: true,
-      partial: { ratio: 0.5, newStop: entry, newTrailing },
+      partial: { ratio: 0.8, newStop: entry, newTrailing },
     };
   }
 
   // ------------------------------------------------------------------
   // 2. Хард-стоп: после частичного выхода — на безубытке, иначе —
-  //    initialStopMult × ATR от цены входа.
+  //    ЗАФИКСИРОВАННЫЙ стоп входа (initialStopMult × ATR на момент входа,
+  //    он же сохранён в positions.stop_loss). Пересчитывать его от текущего
+  //    ATR каждый цикл нельзя: при сжатии волатильности стоп подтягивался к
+  //    цене и выбивал позицию раньше (XLM: -5.18 % превратились в -4.76 %).
   // ------------------------------------------------------------------
   let hard: number;
   if (partialDone) {
     hard = entry; // безубыток
-  } else if (p.initialStopMult > 0 && atr4h) {
-    hard = entry - p.initialStopMult * atr4h;
+  } else if (p.initialStopMult > 0) {
+    const fixedStop = Number(position.stop_loss);
+    if (Number.isFinite(fixedStop) && fixedStop > 0 && fixedStop < entry) {
+      hard = fixedStop;
+    } else if (atr4h) {
+      hard = entry - p.initialStopMult * atr4h;
+    } else {
+      hard = 0;
+    }
   } else {
     hard = 0;
   }
@@ -708,10 +777,17 @@ export function manageAdaptive(
   for (let n = 0; n < window.length; n += 1) {
     const bar = window[n];
     const forming = !!opts.lastBarForming && n === window.length - 1;
-    if (hard > 0 && bar.low <= hard) {
-      const fill = Math.min(bar.open, hard);
+    // The bar that was still open when the stop moved carries price action
+    // from before it existed; its close is a price after the move, so it is
+    // safe to judge — its earlier low is not. Bars that had already closed
+    // before the move cannot testify about the new level at all.
+    if (hasLevelChange && bar.ts + hourMs <= levelChangedMs) continue;
+    // Spot has no resting stop order, so the hard stop is also confirmed by a
+    // CLOSE below it, the same way the trailing stop is. A wick through the
+    // level is not an exit the worker could actually have filled.
+    if (hard > 0 && bar.close <= hard) {
       return {
-        exit: { exit: true, kind: "stop", reason: `Стоп-лосс ${roundPrice(hard)}`, price: roundPrice(Math.min(fill, hard)) },
+        exit: { exit: true, kind: "stop", reason: `Стоп-лосс ${roundPrice(hard)}`, price: roundPrice(bar.close) },
         trailing_stop: stop,
         changed,
         partial: null,
@@ -747,6 +823,31 @@ export function manageAdaptive(
             changed = true;
           }
         }
+      }
+    }
+  }
+
+  // Fixed target: checked on the bar high, the same way decideExit does it.
+  // The stop is checked above, per bar, so a bar that hit both levels counts
+  // as a stop — the conservative reading when the order inside the bar is
+  // unknown.
+  const target = Number(position.take_profit);
+  if (target > 0) {
+    for (const bar of window) {
+      if (hasLevelChange && bar.ts + hourMs <= levelChangedMs) continue;
+      if (Number.isFinite(entryMs) && bar.ts <= entryMs) continue;
+      if (bar.high >= target) {
+        return {
+          exit: {
+            exit: true,
+            kind: "target",
+            reason: `Тейк-профит ${roundPrice(target)}`,
+            price: roundPrice(Math.max(bar.open, target)),
+          },
+          trailing_stop: stop,
+          changed,
+          partial: null,
+        };
       }
     }
   }

@@ -18,7 +18,7 @@ export type ExchangeId = (typeof EXCHANGES)[number];
  * This is DATA only. Orders, balances and signing still go to the account's
  * own exchange.
  */
-export const DATA_SOURCES = ["okx", "bybit"] as const;
+export const DATA_SOURCES = ["okx", "bybit", "mexc"] as const;
 export type DataSource = (typeof DATA_SOURCES)[number];
 /** The venue data is read from first. */
 export const MARKET_DATA_EXCHANGE: DataSource = DATA_SOURCES[0];
@@ -26,6 +26,7 @@ export const MARKET_DATA_EXCHANGE: DataSource = DATA_SOURCES[0];
 const SOURCE_COOLDOWN_MS: Record<string, number> = {
   okx: 30_000, // rate limit on the shared IP: skip OKX for the rest of the cycle
   bybit: 10 * 60_000, // geo-block page: skip Bybit for 10 minutes
+  mexc: 60_000, // brief WAF hiccups: skip MEXC for a minute
 };
 const sourceCooldown = new Map<string, { until: number; reason: string }>();
 
@@ -154,6 +155,7 @@ async function fromDataSource<T>(
 const TIMEFRAMES: Record<string, Record<string, string>> = {
   bybit: { "1m": "1", "5m": "5", "15m": "15", "1h": "60", "4h": "240", "1d": "D" },
   binance: { "1m": "1m", "5m": "5m", "15m": "15m", "1h": "1h", "4h": "4h", "1d": "1d" },
+  mexc: { "1m": "1m", "5m": "5m", "15m": "15m", "1h": "60m", "4h": "4h", "1d": "1d" },
   okx: { "1m": "1m", "5m": "5m", "15m": "15m", "1h": "1H", "4h": "4H", "1d": "1D" },
 };
 
@@ -290,6 +292,7 @@ export async function fetchJson(url: string, init?: RequestInit, timeoutMs = 200
 function exchangeOf(url: string): string {
   if (url.includes("bybit") || url.includes("bytick")) return "bybit";
   if (url.includes("okx")) return "okx";
+  if (url.includes("mexc")) return "mexc";
   return "binance";
 }
 
@@ -433,7 +436,9 @@ export async function fetchCandleHistory(
       trace.push(`stop: budget (${subrequestsUsed()} used)`);
       break;
     }
-    const pageSize = Math.min(300, limit - seen.size);
+    const pageCap =
+      exchange === "bybit" || exchange === "binance" ? 1000 : exchange === "mexc" ? 500 : 300;
+    const pageSize = Math.min(pageCap, limit - seen.size);
     let rows: Candle[];
     try {
       rows = await fetchHistoryPage(exchange, market, timeframe, pageSize, cursor);
@@ -531,13 +536,24 @@ async function fetchHistoryPage(
       volume: Number(r[5]),
     }));
   }
-  if (exchange === "bybit") {
-    const interval = TIMEFRAMES.bybit[timeframe] || "60";
-    const end = cursor ? `&end=${cursor}` : "";
-    const url = `https://api.bybit.com/v5/market/kline?category=spot&symbol=${market}&interval=${interval}&limit=${Math.min(pageSize, 1000)}${end}`;
+  if (exchange === "mexc") {
+    // MEXC speaks the Binance klines shape (max 500 bars per call) and covers
+    // many pairs Bybit does not list; it is a history-only fallback for the
+    // backtester (the live engine's DATA_SOURCES stay okx/bybit).
+    const interval = TIMEFRAMES.mexc[timeframe] || "60m";
+    // MEXC ignores endTime unless startTime is supplied too, so pass a window
+    // sized for the requested page (it otherwise re-sends the newest 500).
+    const barMs = TIMEFRAME_MS[timeframe] ?? 60 * 60_000;
+    const limitN = Math.min(pageSize, 500);
+    const end = cursor ? cursor - 1 : null;
+    const range = end ? `&endTime=${end}&startTime=${end - limitN * barMs}` : "";
+    const url = `https://api.mexc.com/api/v3/klines?symbol=${market}&interval=${interval}&limit=${limitN}${range}`;
     const data = await fetchJson(url, undefined, 8000);
-    if (data.retCode !== 0) throw new Error(`${data.retCode}: ${data.retMsg}`);
-    const rows = (data.result?.list || []).map((r: string[]) => ({
+    if (!Array.isArray(data)) {
+      throw new Error(exchangeError("mexc", data) || "MEXC: нет данных");
+    }
+    if (!data.length) return [];
+    return data.map((r: any[]) => ({
       ts: Number(r[0]),
       open: Number(r[1]),
       high: Number(r[2]),
@@ -545,8 +561,76 @@ async function fetchHistoryPage(
       close: Number(r[4]),
       volume: Number(r[5]),
     }));
-    if (!rows.length) throw new Error("Bybit: пустой ответ (пара недоступна в этом регионе)");
-    return rows;
+  }
+  if (exchange === "binance") {
+    const interval = TIMEFRAMES.binance[timeframe] || "1h";
+    // endTime is inclusive: step strictly behind the oldest bar we already have.
+    const end = cursor ? `&endTime=${cursor - 1}` : "";
+    // data-api.binance.vision is Binance's public market-data mirror: it serves
+    // the same klines from Cloudflare locations where api.binance.com is
+    // geo-blocked (HTTP 451 / HTML).
+    let lastError: unknown = null;
+    for (const host of ["https://api.binance.com", "https://data-api.binance.vision"]) {
+      const url = `${host}/api/v3/klines?symbol=${market}&interval=${interval}&limit=${Math.min(pageSize, 1000)}${end}`;
+      try {
+        const data = await fetchJson(url, undefined, 8000);
+        if (!Array.isArray(data)) {
+          const message = exchangeError("binance", data) || "Binance: пустой ответ";
+          // A business error (bad symbol) is the same on the mirror host.
+          if (/^-\d+:/.test(message)) throw Object.assign(new Error(message), { fatal: true });
+          throw new Error(message);
+        }
+        if (!data.length) return [];
+        return data.map((r: any[]) => ({
+          ts: Number(r[0]),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: Number(r[5]),
+        }));
+      } catch (cause) {
+        lastError = cause;
+        if ((cause as { fatal?: boolean })?.fatal) break;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("Binance: нет данных");
+  }
+  if (exchange === "bybit") {
+    const interval = TIMEFRAMES.bybit[timeframe] || "60";
+    const end = cursor ? `&end=${cursor}` : "";
+    // api.bytick.com is Bybit's alternate market-data host; the main API can
+    // be geo-blocked from some Cloudflare locations.
+    let lastError: unknown = null;
+    for (const host of ["https://api.bybit.com", "https://api.bytick.com"]) {
+      const url = `${host}/v5/market/kline?category=spot&symbol=${market}&interval=${interval}&limit=${Math.min(pageSize, 1000)}${end}`;
+      try {
+        const data = await fetchJson(url, undefined, 8000);
+        if (data.retCode !== 0) {
+          const message = `${data.retCode}: ${data.retMsg}`;
+          // Params/symbol errors are the same on the alternate host.
+          if (data.retCode !== 10006 && !/rate limit/i.test(String(data.retMsg))) {
+            throw Object.assign(new Error(message), { fatal: true });
+          }
+          throw new Error(message);
+        }
+        const rows = (data.result?.list || []).map((r: string[]) => ({
+          ts: Number(r[0]),
+          open: Number(r[1]),
+          high: Number(r[2]),
+          low: Number(r[3]),
+          close: Number(r[4]),
+          volume: Number(r[5]),
+        }));
+        // Empty list with retCode 0 = the pair is not listed on Bybit spot,
+        // not a venue failure: let the caller try the next history venue.
+        return rows;
+      } catch (cause) {
+        lastError = cause;
+        if ((cause as { fatal?: boolean })?.fatal) break;
+      }
+    }
+    throw lastError instanceof Error ? lastError : new Error("Bybit: нет данных");
   }
   throw new Error(`Unsupported exchange ${exchange}`);
 }
@@ -716,10 +800,18 @@ function candleTtlMs(timeframe: string): number {
       return 60_000;
     case "15m":
       return 120_000;
+    case "1h":
+      // 2 min, not 30: exits are checked on these bars and spot has no
+      // resting exchange stop. With a 30-min TTL a stop could be seen up to
+      // half an hour late. 2 min keeps 20 symbols ≈ 20 requests in a cycle —
+      // well inside the 50-subrequest budget (and shared by both bots).
+      return 2 * 60_000;
     case "4h":
       return 10 * 60_000;
     case "1d":
-      return 30 * 60_000;
+      // Daily bars change at most once per day; 6h keeps the rs/regime
+      // filters fresh enough without re-fetching every half hour.
+      return 6 * 60 * 60_000;
     default:
       return 4 * 60_000; // 1h
   }
@@ -795,6 +887,17 @@ async function fetchPriceFrom(exchange: string, symbol: string): Promise<number>
   if (exchange === "okx") {
     const data = await fetchOkx(`https://www.okx.com/api/v5/market/ticker?instId=${market}`, 8000);
     const price = Number(data.data?.[0]?.last);
+    if (!price) throw new Error(`No price for ${symbol}`);
+    return price;
+  }
+  if (exchange === "mexc") {
+    // Binance-compatible single-symbol price endpoint.
+    const data = await fetchJson(
+      `https://api.mexc.com/api/v3/ticker/price?symbol=${market}`,
+      undefined,
+      8000,
+    );
+    const price = Number(data.price);
     if (!price) throw new Error(`No price for ${symbol}`);
     return price;
   }
@@ -917,6 +1020,37 @@ async function fetchTickersFromExchange(exchange: string, quote: string, limit: 
     if (!rows.length) throw new Error("Binance вернул пустой список пар");
     return rows.sort((a, b) => b.volumeQuote24h - a.volumeQuote24h).slice(0, limit);
   }
+  if (exchange === "mexc") {
+    // Binance-compatible 24h stats; symbol list is large (~1300 USDT pairs)
+    // and pairs Bybit does not list (HYPE, PUMP, …) trade here.
+    const data = await fetchJson(
+      `https://api.mexc.com/api/v3/ticker/24hr`,
+      undefined,
+      9000,
+    );
+    if (!Array.isArray(data)) throw new Error(exchangeError("mexc", data) || "MEXC tickers unavailable");
+    const rows: Ticker[] = data
+      .map((row: any) => {
+        const raw = String(row?.symbol || "");
+        if (!raw.endsWith(quote)) return null;
+        const base = raw.slice(0, -quote.length);
+        const price = Number(row?.lastPrice);
+        if (!base || !price || !Number.isFinite(price)) return null;
+        return {
+          symbol: `${base}/${quote}`,
+          base,
+          quote,
+          price,
+          change24h: Number(row?.priceChangePercent || 0) * 100,
+          high24h: Number(row?.highPrice || 0),
+          low24h: Number(row?.lowPrice || 0),
+          volumeQuote24h: Number(row?.quoteVolume || 0),
+        } as Ticker;
+      })
+      .filter((row: Ticker | null): row is Ticker => Boolean(row));
+    if (!rows.length) throw new Error("MEXC вернул пустой список пар");
+    return rows.sort((a, b) => b.volumeQuote24h - a.volumeQuote24h).slice(0, limit);
+  }
 
   throw new Error(`Unsupported exchange ${exchange}`);
 }
@@ -1034,6 +1168,16 @@ async function fetchSpotInstruments(exchange: string, quote: string): Promise<Se
       if (String(row?.quoteCcy || "").toUpperCase() !== quote) continue;
       if (String(row?.state || "") !== "live") continue;
       const base = String(row?.baseCcy || "").toUpperCase();
+      if (BASE_RE.test(base)) pairs.add(`${base}/${quote}`);
+    }
+  } else if (exchange === "mexc") {
+    const data = await fetchJson("https://api.mexc.com/api/v3/exchangeInfo", undefined, 9000);
+    if (!Array.isArray(data?.symbols)) throw new Error(exchangeError("mexc", data) || "MEXC instruments unavailable");
+    for (const row of data.symbols) {
+      if (String(row?.quoteAsset || "").toUpperCase() !== quote) continue;
+      if (String(row?.status || "") !== "1") continue;
+      if (row?.isSpotTradingAllowed === false) continue;
+      const base = String(row?.baseAsset || "").toUpperCase();
       if (BASE_RE.test(base)) pairs.add(`${base}/${quote}`);
     }
   } else {
@@ -1165,6 +1309,18 @@ export async function fetchBalance(account: ExchangeAccount, env: Env): Promise<
     return Number(detail?.availBal ?? detail?.cashBal ?? 0);
   }
 
+  if (account.exchange === "mexc") {
+    // Binance-compatible signed account endpoint; USDT free balance.
+    const query = `timestamp=${Date.now()}&recvWindow=20000`;
+    const sign = await hmacSha256Hex(creds.apiSecret, query);
+    const data = await fetchJson(`${base}/api/v3/account?${query}&signature=${sign}`, {
+      headers: { "X-MEXC-APIKEY": creds.apiKey },
+    });
+    if (data.code) throw new Error(`${data.code}: ${data.msg}`);
+    const coin = (data.balances || []).find((b: any) => b.asset === quote);
+    return Number(coin?.free || 0);
+  }
+
   throw new Error(`Unsupported exchange ${account.exchange}`);
 }
 
@@ -1260,6 +1416,19 @@ export async function marketBuyQuote(
     return { id: data.data?.[0]?.ordId || "okx", amount: quoteAmount / price, price, cost: quoteAmount, fee: 0, raw: data };
   }
 
+  if (account.exchange === "mexc") {
+    // MEXC speaks the Binance v3 signed-order dialect; market buy by quote amount.
+    const query = `symbol=${market}&side=BUY&type=MARKET&quoteOrderQty=${round(quoteAmount, 6)}&timestamp=${Date.now()}&recvWindow=20000`;
+    const sign = await hmacSha256Hex(creds.apiSecret, query);
+    const data = await fetchJson(`${base}/api/v3/order?${query}&signature=${sign}`, {
+      method: "POST",
+      headers: { "X-MEXC-APIKEY": creds.apiKey },
+    });
+    const filled = Number(data.executedQty || 0);
+    const cost = Number(data.cummulativeQuoteQty || quoteAmount);
+    return { id: String(data.orderId), amount: filled || cost / price, price: filled ? cost / filled : price, cost, fee: 0, raw: data };
+  }
+
   throw new Error(`Unsupported exchange ${account.exchange}`);
 }
 
@@ -1337,6 +1506,18 @@ export async function marketSellBase(
     });
     if (data.code !== "0") throw new Error(`${data.code}: ${data.msg}`);
     return { id: data.data?.[0]?.ordId || "okx", amount: baseAmount, price, cost: baseAmount * price, fee: 0, raw: data };
+  }
+
+  if (account.exchange === "mexc") {
+    const query = `symbol=${market}&side=SELL&type=MARKET&quantity=${round(baseAmount, 8)}&timestamp=${Date.now()}&recvWindow=20000`;
+    const sign = await hmacSha256Hex(creds.apiSecret, query);
+    const data = await fetchJson(`${base}/api/v3/order?${query}&signature=${sign}`, {
+      method: "POST",
+      headers: { "X-MEXC-APIKEY": creds.apiKey },
+    });
+    const filled = Number(data.executedQty || baseAmount);
+    const cost = Number(data.cummulativeQuoteQty || baseAmount * price);
+    return { id: String(data.orderId), amount: filled, price: filled ? cost / filled : price, cost, fee: 0, raw: data };
   }
 
   throw new Error(`Unsupported exchange ${account.exchange}`);

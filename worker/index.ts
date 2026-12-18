@@ -2,7 +2,7 @@ import { aiChat, aiConfirmSignal, aiMarketAnalysis, buildMarketContext } from ".
 import { backtestSymbol, barsForDays, summarizeBacktest, type BacktestReport } from "./backtest";
 import { checkPassword, createToken, isAuthorized } from "./auth";
 import { decryptSecret, encryptSecret, maskSecret } from "./crypto";
-import { getSetting, getTradingMode, logEvent, setSetting } from "./db";
+import { adminChatId, getSetting, getTradingMode, logEvent, setSetting } from "./db";
 import { MIN_BUDGET_PER_BOT, resolveBotConfig, runCycle } from "./engine";
 import { marketPulse, normalizePulseWindow } from "./pulse";
 import {
@@ -15,6 +15,7 @@ import {
   fetchTicker,
   tradablePairs,
   dataSourceState,
+  noteSubrequests,
   resetSubrequestBudget,
   subrequestBudgetLeft,
   subrequestReport,
@@ -23,8 +24,8 @@ import {
 } from "./exchanges";
 import { evaluateEntry } from "./strategy";
 import { aggregateCandles, ENTRY_TIMEFRAME, higherTrend, TREND_TIMEFRAME } from "./timeframes";
-import type { Bot, BotConfig, BotRow, Candle, D1Database, Env, ExchangeAccount, ExecutionOutcome, Position } from "./types";
-import { mergeConfig } from "./types";
+import type { Bot, BotConfig, BotRow, Candle, D1Database, Env, ExchangeAccount, ExecutionOutcome, Position, StrategyConfig } from "./types";
+import { DEFAULT_CONFIG, mergeConfig } from "./types";
 import {
   activeLessonTexts,
   addLesson,
@@ -38,17 +39,47 @@ import {
   analyzeBot,
   createSuggestion,
   applyChanges,
+  applyTunableValues,
+  TUNABLE,
   recordVersion,
   ensureBaselineVersion,
   listVersions,
   getVersionParams,
   diffConfigs,
+  describeChanges,
+  MIN_CLOSED_TRADES,
+  MIN_LOSING_TRADES,
   type LessonOwner,
 } from "./lessons";
 import { analyzeTrade, getTradeReview } from "./review";
 import { autoSelectCoins, runAutoSelectAll, runAutoSelectForBot } from "./autoselect";
-import { closePositionManually, executeManualTrade } from "./manual";
-import { notifySettings, setNotifySetting, type NotifyKind } from "./notify";
+import { closePositionManually, executeManualTrade, type ManualTradeInput } from "./manual";
+import { NOTIFY_KINDS, NOTIFY_LABELS, notifySettings, setNotifySetting, type NotifyKind } from "./notify";
+import {
+  OPTIMIZE_DEFAULTS,
+  OPTIMIZE_LIMITS,
+  bestAttempt,
+  createSession,
+  listSessions,
+  loadSession,
+  proposeNext,
+  publicSession,
+  saveSession,
+  scoreStats,
+  targetMet,
+  type OptimizeAttempt,
+} from "./optimizer";
+import { handleUpdate, sendImprovementProposal, tgSendStrict } from "./telegram";
+import {
+  applyImprovementSwitch,
+  ImprovementError,
+  listImprovements,
+  listSwitches,
+  rejectImprovement,
+  rollbackSwitch,
+  runAutoImprovements,
+} from "./improvements";
+import { parseSignal } from "./signal_parser";
 import { isTradableBase } from "./universe";
 
 const CORS = {
@@ -56,8 +87,6 @@ const CORS = {
   "Access-Control-Allow-Methods": "GET, POST, PUT, PATCH, DELETE, OPTIONS",
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
-
-const MIN_LOSING_TRADES = 20;
 
 function error(message: string, status = 400): Response {
   return new Response(JSON.stringify({ success: false, error: message }), {
@@ -71,6 +100,23 @@ function json(data: any, status = 200): Response {
     status,
     headers: { "Content-Type": "application/json", ...CORS },
   });
+}
+
+/**
+ * One call to the Telegram Bot API. `sendMessage` is not routed through here:
+ * it lives in telegram.ts so engine notifications share the same formatting and
+ * budget accounting. This is for the management calls (getMe, getWebhookInfo,
+ * setWebhook).
+ */
+async function tgApi(env: Env, method: string, payload?: unknown): Promise<any> {
+  if (!env.TELEGRAM_BOT_TOKEN) throw new Error("TELEGRAM_BOT_TOKEN не задан");
+  noteSubrequests(1);
+  const response = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/${method}`, {
+    method: payload === undefined ? "GET" : "POST",
+    headers: { "Content-Type": "application/json" },
+    ...(payload === undefined ? {} : { body: JSON.stringify(payload) }),
+  });
+  return response.json().catch(() => ({}));
 }
 
 function parseSymbols(value: unknown): string[] {
@@ -96,8 +142,8 @@ export default {
     const path = url?.pathname?.replace(/\/+$/, "") || "/";
     const method = request?.method;
 
-    // Serve frontend for non-API requests
-    if (!path.startsWith("/api/")) {
+    // Serve frontend for non-API requests (Telegram webhook paths are API)
+    if (!path.startsWith("/api/") && path !== "/telegram/webhook" && path !== "/telegram-webhook") {
       // For development, redirect to localhost:3000
       if (process.env.NODE_ENV === "development") {
         const targetUrl = new URL(request.url);
@@ -299,31 +345,111 @@ export default {
       }
       if (path === "/api/v1/overview" && method === "GET") {
         const mode = await getTradingMode(env);
+        const resetRow = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+          .bind("reset_trade_id")
+          .first<{ value: string }>();
+        const resetTradeId = Number(resetRow?.value || 0) || 0;
+        const resetAtRow = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+          .bind("pnl_reset_at")
+          .first<{ value: string }>();
         const bots = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running FROM bots").first<any>();
-        const positions = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions").first<any>();
-        const trades = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl IS NOT NULL THEN pnl ELSE 0 END) AS pnl FROM trades WHERE status!='open' AND pnl IS NOT NULL").first<any>();
+        const positions = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open' AND amount > 0").first<any>();
+        const trades = await env.DB.prepare(
+          "SELECT COUNT(*) AS total, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl IS NOT NULL THEN pnl ELSE 0 END) AS pnl FROM trades WHERE status!='open' AND pnl IS NOT NULL AND id > ?",
+        ).bind(resetTradeId).first<any>();
         const recentTrades = await env.DB.prepare("SELECT * FROM trades ORDER BY created_at DESC LIMIT 10").all<any>();
-        const openPositions = await env.DB.prepare("SELECT * FROM positions WHERE status='open' ORDER BY id").all<any>();
+        const openPositions = await env.DB.prepare("SELECT * FROM positions WHERE status='open' AND amount > 0 ORDER BY id").all<any>();
         const topCoins = await env.DB.prepare("SELECT symbol, SUM(pnl) AS net_pnl, COUNT(*) AS trades FROM trades GROUP BY symbol ORDER BY net_pnl DESC LIMIT 7").all<any>();
         const signalCount = await env.DB.prepare("SELECT COUNT(*) AS total FROM signals").first<{ total: number }>();
         const recentSignals = await env.DB.prepare(
-          "SELECT * FROM signals ORDER BY created_at DESC, id DESC LIMIT 10",
+          `SELECT s.*, b.name AS bot_name
+             FROM signals s
+             LEFT JOIN bots b ON s.bot_id = b.id
+            ORDER BY s.created_at DESC, s.id DESC
+            LIMIT 10`,
         ).all<any>();
         const coins = (topCoins.results || []) as any[];
         const profitable = coins.filter(c => Number(c.net_pnl) > 0);
         const losing = coins.filter(c => Number(c.net_pnl) < 0);
         const profitableTotal = profitable.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
         const losingTotal = losing.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
-        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0) }, signals: Number(signalCount?.total || 0), recent_trades: recentTrades.results || [], recent_signals: recentSignals.results || [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0) });
+        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0) }, signals: Number(signalCount?.total || 0), recent_trades: recentTrades.results || [], recent_signals: recentSignals.results || [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0), pnl_reset: { trade_id: resetTradeId, at: resetAtRow?.value || "" } });
       }
       if (path === "/api/v1/stats/coins" && method === "GET") {
-        const rows = await env.DB.prepare("SELECT symbol, SUM(pnl) AS net_pnl, COUNT(*) AS trades, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades GROUP BY symbol ORDER BY net_pnl DESC LIMIT 50").all<any>();
-        const coins = (rows.results || []).map((c:any) => { const trades=Number(c.trades||0), wins=Number(c.wins||0); return {symbol:c.symbol,trades,wins,losses:Number(c.losses||0),win_rate:trades?(wins/trades)*100:0,gross_pnl:Number(c.net_pnl||0),fees:0,net_pnl:Number(c.net_pnl||0),volume:0,avg_pnl_pct:null,best:0,worst:0,last_trade_at:null}; });
-        const topProfitable = coins.filter(c => c.net_pnl > 0);
-        const topLosing = coins.filter(c => c.net_pnl < 0);
-        const profitableTotal = topProfitable.reduce((s,c)=>s+c.net_pnl,0);
-        const losingTotal = topLosing.reduce((s,c)=>s+c.net_pnl,0);
-        return json({ since_reset:true, reset_trade_id:0, coins_total:coins.length, profitable_total:profitableTotal, losing_total:losingTotal, net_pnl:profitableTotal+losingTotal, coins, top_profitable:topProfitable, top_losing:topLosing });
+        // `since_reset` is on by default; the UI sends 0 to include everything.
+        const sinceReset = url.searchParams.get("since_reset") !== "0";
+        const mode = url.searchParams.get("mode");
+        const resetRow = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+          .bind("reset_trade_id")
+          .first<{ value: string }>();
+        const resetTradeId = Number(resetRow?.value || 0) || 0;
+        const clauses = ["t.status != 'open'", "t.pnl IS NOT NULL"];
+        const binds: any[] = [];
+        if (sinceReset) {
+          clauses.push("t.id > ?");
+          binds.push(resetTradeId);
+        }
+        if (mode === "demo" || mode === "live") {
+          clauses.push("t.mode = ?");
+          binds.push(mode === "demo" ? "dry" : "live");
+        }
+        const { results } = await env.DB.prepare(
+          `SELECT t.symbol AS symbol,
+                  COUNT(*) AS trades,
+                  SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) > 0 THEN 1 ELSE 0 END) AS wins,
+                  SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) < 0 THEN 1 ELSE 0 END) AS losses,
+                  SUM(COALESCE(t.pnl, 0)) AS gross_pnl,
+                  SUM(COALESCE(t.fee, 0)) AS fees,
+                  SUM(COALESCE(t.net_pnl, t.pnl, 0)) AS net_pnl,
+                  SUM(COALESCE(t.cost, t.price * t.amount, 0)) AS volume,
+                  AVG(CASE WHEN COALESCE(t.cost, 0) > 0 THEN (COALESCE(t.net_pnl, t.pnl, 0) / t.cost) * 100 END) AS avg_pnl_pct,
+                  MAX(COALESCE(t.net_pnl, t.pnl, 0)) AS best,
+                  MIN(COALESCE(t.net_pnl, t.pnl, 0)) AS worst,
+                  MAX(COALESCE(t.closed_at, t.created_at)) AS last_trade_at
+             FROM trades t
+            WHERE ${clauses.join(" AND ")}
+            GROUP BY t.symbol
+            ORDER BY net_pnl DESC
+            LIMIT 50`,
+        )
+          .bind(...binds)
+          .all<any>();
+        const coins = (results || []).map((c: any) => {
+          const trades = Number(c.trades || 0);
+          const wins = Number(c.wins || 0);
+          const symbol = String(c.symbol || "");
+          return {
+            symbol,
+            base: symbol.split("/")[0] || symbol,
+            trades,
+            wins,
+            losses: Number(c.losses || 0),
+            win_rate: trades ? (wins / trades) * 100 : 0,
+            gross_pnl: Number(c.gross_pnl || 0),
+            fees: Number(c.fees || 0),
+            net_pnl: Number(c.net_pnl || 0),
+            volume: Number(c.volume || 0),
+            avg_pnl_pct: c.avg_pnl_pct === null || c.avg_pnl_pct === undefined ? null : Number(c.avg_pnl_pct),
+            best: Number(c.best || 0),
+            worst: Number(c.worst || 0),
+            last_trade_at: c.last_trade_at ?? null,
+          };
+        });
+        const topProfitable = coins.filter((c) => c.net_pnl > 0);
+        const topLosing = coins.filter((c) => c.net_pnl < 0);
+        const profitableTotal = topProfitable.reduce((s, c) => s + c.net_pnl, 0);
+        const losingTotal = topLosing.reduce((s, c) => s + c.net_pnl, 0);
+        return json({
+          since_reset: sinceReset,
+          reset_trade_id: resetTradeId,
+          coins_total: coins.length,
+          profitable_total: profitableTotal,
+          losing_total: losingTotal,
+          net_pnl: profitableTotal + losingTotal,
+          coins,
+          top_profitable: topProfitable,
+          top_losing: topLosing,
+        });
       }
       if (path === "/api/v1/market/pulse" && method === "GET") {
         const windowDays = normalizePulseWindow(url.searchParams.get("window"));
@@ -342,7 +468,8 @@ export default {
           spot_only: true,
           version: "2.0",
           trading_enabled: tradingMode !== "disabled",
-          db: "connected"
+          db: "connected",
+          sources: dataSourceState()
         });
       }
 
@@ -369,9 +496,34 @@ export default {
           : { authorized: false }, 401);
       }
 
+      // --- Telegram webhook (no auth: Telegram calls it, the secret header guards it) ---
+      if (
+        (path === "/api/v1/telegram/webhook" || path === "/telegram/webhook" || path === "/telegram-webhook") &&
+        method === "POST"
+      ) {
+        const secret = env.TELEGRAM_WEBHOOK_SECRET;
+        if (secret && request.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) {
+          return error("Unauthorized", 401);
+        }
+        const update = (await request.json().catch(() => null)) as any;
+        if (!update) return json({ ok: true });
+        // One owner: once the chat is bound, commands from any other chat are
+        // ignored, so a stranger cannot take over the bot by sending /start.
+        const chatId = String(
+          update?.message?.chat?.id ?? update?.callback_query?.message?.chat?.id ?? "",
+        );
+        const bound = await adminChatId(env);
+        if (bound && chatId && chatId !== bound) return json({ ok: true });
+        await handleUpdate(env, update);
+        return json({ ok: true });
+      }
+
       // --- Public API without auth ---
+      // The list is public because the worker's own HTML page reads it without
+      // a token. It returns drafts too: a «Черновик» must stay visible in the
+      // UI, otherwise turning a strategy off would make it unrecoverable.
       if (path === "/api/v1/strategies" && method === "GET") {
-        const { results } = await env.DB.prepare("SELECT * FROM strategies WHERE is_active = 1 ORDER BY id").all<any>();
+        const { results } = await env.DB.prepare("SELECT * FROM strategies ORDER BY id").all<any>();
         return json(results.map((s) => ({ ...s, params: mergeConfig(s.params) })));
       }
 
@@ -380,10 +532,293 @@ export default {
         return error("Unauthorized", 401);
       }
 
+      // Whitelisted parameters the UI may edit by hand (and the AI may propose).
+      if (path === "/api/v1/strategies/tunable" && method === "GET") {
+        return json(
+          Object.entries(TUNABLE).map(([key, spec]) => ({
+            path: key,
+            label: spec.label,
+            min: spec.min,
+            max: spec.max,
+            integer: Boolean(spec.integer),
+            boolean: Boolean(spec.boolean),
+          })),
+        );
+      }
+
+      // --- Strategy CRUD (the UI creates, edits, parks and clones strategies) ---
+      if (path === "/api/v1/strategies" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          name?: string;
+          kind?: string;
+          description?: string;
+          params?: unknown;
+        };
+        const name = String(body.name || "").trim();
+        if (!name) return error("Не указано имя стратегии", 400);
+        const existing = await env.DB.prepare("SELECT id FROM strategies WHERE name = ?")
+          .bind(name)
+          .first<{ id: number }>();
+        if (existing) return error("Стратегия с таким именем уже есть", 409);
+        const params = mergeConfig(body.params);
+        const kind = String(body.kind || params.kind || "technical");
+        const created = await env.DB.prepare(
+          "INSERT INTO strategies (name, kind, description, params) VALUES (?, ?, ?, ?) RETURNING *",
+        )
+          .bind(name, kind, String(body.description || ""), JSON.stringify(params))
+          .first<any>();
+        if (!created) return error("Не удалось создать стратегию", 500);
+        await ensureBaselineVersion(env, Number(created.id), params, name);
+        await logEvent(env, "info", `Стратегия «${name}» создана`);
+        return json({ ...created, params: mergeConfig(created.params) }, 201);
+      }
+
+      if (path.match(/^\/api\/v1\/strategies\/(\d+)$/)) {
+        const id = Number(path.match(/^\/api\/v1\/strategies\/(\d+)$/)?.[1]);
+
+        if (method === "PATCH" || method === "PUT") {
+          const body = (await request.json().catch(() => ({}))) as {
+            name?: string;
+            description?: string;
+            params?: unknown;
+            is_active?: boolean | number;
+          };
+          const current = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+            .bind(id)
+            .first<any>();
+          if (!current) return error("Стратегия не найдена", 404);
+
+          const name = body.name !== undefined ? String(body.name).trim() : current.name;
+          if (!name) return error("Пустое имя стратегии", 400);
+          if (name !== current.name) {
+            const duplicate = await env.DB.prepare("SELECT id FROM strategies WHERE name = ? AND id != ?")
+              .bind(name, id)
+              .first<{ id: number }>();
+            if (duplicate) return error("Стратегия с таким именем уже есть", 409);
+          }
+
+          const before = mergeConfig(current.params);
+          const params = body.params !== undefined ? applyTunableValues(before, body.params) : before;
+          const paramsChanged = JSON.stringify(params) !== JSON.stringify(before);
+          // Parameters are changed only by the automatic AI improvement
+          // (through a separate clone). The user confirms/rolls back a switch;
+          // manual tuning from the UI or API is deliberately disabled.
+          if (paramsChanged) {
+            return error(
+              "Ручное изменение параметров отключено: параметры меняет только ИИ через автоулучшение",
+              403,
+            );
+          }
+          const isActive =
+            body.is_active === undefined ? current.is_active : body.is_active ? 1 : 0;
+
+          const updated = await env.DB.prepare(
+            `UPDATE strategies SET name = ?, description = ?, params = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP
+              WHERE id = ? RETURNING *`,
+          )
+            .bind(
+              name,
+              body.description !== undefined ? String(body.description) : current.description,
+              JSON.stringify(params),
+              isActive,
+              id,
+            )
+            .first<any>();
+          if (!updated) return error("Не удалось обновить стратегию", 500);
+
+          // Only a real parameter change is a version; renaming or parking is not.
+          if (paramsChanged) {
+            await recordVersion(
+              env,
+              id,
+              params,
+              "manual",
+              describeChanges(diffConfigs(before, params), 6),
+              name,
+            );
+          }
+          await logEvent(env, "info", `Стратегия «${name}» обновлена`, null);
+          return json({ ...updated, params: mergeConfig(updated.params) });
+        }
+
+        if (method === "DELETE") {
+          const strategy = await env.DB.prepare("SELECT name FROM strategies WHERE id = ?")
+            .bind(id)
+            .first<{ name: string }>();
+          if (!strategy) return error("Стратегия не найдена", 404);
+          const used = await env.DB.prepare("SELECT COUNT(*) AS total FROM bots WHERE strategy_id = ?")
+            .bind(id)
+            .first<{ total: number }>();
+          const total = Number(used?.total || 0);
+          if (total > 0) {
+            return error(`Стратегию использует ботов: ${total}. Сначала смените им стратегию или удалите их.`, 409);
+          }
+          await env.DB.prepare("DELETE FROM strategy_versions WHERE strategy_id = ?").bind(id).run();
+          await env.DB.prepare("DELETE FROM strategies WHERE id = ?").bind(id).run();
+          await logEvent(env, "warning", `Стратегия «${strategy.name}» удалена`);
+          return json({ ok: true });
+        }
+      }
+
+      if (path.match(/^\/api\/v1\/strategies\/(\d+)\/versions$/) && method === "GET") {
+        const id = Number(path.match(/^\/api\/v1\/strategies\/(\d+)\/versions$/)?.[1]);
+        const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+          .bind(id)
+          .first<any>();
+        if (!strategy) return error("Стратегия не найдена", 404);
+        // Strategies created before versioning have no history yet: seed the
+        // current state so the first rollback affordance exists.
+        await ensureBaselineVersion(env, id, mergeConfig(strategy.params), strategy.name);
+        return json({ versions: await listVersions(env, id), factory: DEFAULT_CONFIG });
+      }
+
+      if (path.match(/^\/api\/v1\/strategies\/(\d+)\/rollback$/) && method === "POST") {
+        const id = Number(path.match(/^\/api\/v1\/strategies\/(\d+)\/rollback$/)?.[1]);
+        const body = (await request.json().catch(() => ({}))) as {
+          version_id?: number;
+          factory?: boolean;
+        };
+        const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+          .bind(id)
+          .first<any>();
+        if (!strategy) return error("Стратегия не найдена", 404);
+
+        let target: StrategyConfig | null = null;
+        let note = "";
+        if (body.factory) {
+          target = DEFAULT_CONFIG;
+          note = "Сброс к заводским настройкам";
+        } else {
+          const versionId = Number(body.version_id);
+          if (!Number.isFinite(versionId) || versionId <= 0) {
+            return error("Не указана версия для отката", 400);
+          }
+          target = await getVersionParams(env, id, versionId);
+          if (!target) return error("Версия не найдена", 404);
+          note = `Откат к версии #${versionId}`;
+        }
+        const params = mergeConfig(target);
+        const updated = await env.DB.prepare(
+          "UPDATE strategies SET params = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+        )
+          .bind(JSON.stringify(params), id)
+          .first<any>();
+        if (!updated) return error("Не удалось откатить стратегию", 500);
+        await recordVersion(env, id, params, "rollback", note, strategy.name);
+        await logEvent(env, "info", `Стратегия «${strategy.name}»: ${note}`);
+        return json({ ok: true, params, note });
+      }
+
+      if (path.match(/^\/api\/v1\/strategies\/(\d+)\/clone$/) && method === "POST") {
+        const id = Number(path.match(/^\/api\/v1\/strategies\/(\d+)\/clone$/)?.[1]);
+        const body = (await request.json().catch(() => ({}))) as { name?: string };
+        const source = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+          .bind(id)
+          .first<any>();
+        if (!source) return error("Стратегия не найдена", 404);
+
+        const baseName = String(body.name || `${source.name} (копия)`).trim().slice(0, 120) || "Копия";
+        let name = baseName;
+        for (let n = 2; n < 100; n += 1) {
+          const taken = await env.DB.prepare("SELECT id FROM strategies WHERE name = ?")
+            .bind(name)
+            .first<{ id: number }>();
+          if (!taken) break;
+          name = `${baseName} ${n}`;
+        }
+        const params = mergeConfig(source.params);
+        const created = await env.DB.prepare(
+          "INSERT INTO strategies (name, kind, description, params) VALUES (?, ?, ?, ?) RETURNING *",
+        )
+          .bind(name, source.kind, source.description || "", JSON.stringify(params))
+          .first<any>();
+        if (!created) return error("Не удалось клонировать стратегию", 500);
+        await ensureBaselineVersion(env, Number(created.id), params, name);
+        await logEvent(env, "info", `Стратегия «${source.name}» склонирована в «${name}»`);
+        return json({ ...created, params: mergeConfig(created.params) }, 201);
+      }
+
+      // --- Automatic strategy improvement ---
+      if (path === "/api/v1/improvements" && method === "GET") {
+        const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || "100") || 100));
+        const [improvements, switches] = await Promise.all([
+          listImprovements(env, limit),
+          listSwitches(env, 50),
+        ]);
+        return json({ improvements, switches });
+      }
+
+      if (path === "/api/v1/improvements/run" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { bot_id?: number };
+        const botId = Number(body.bot_id || 0) || undefined;
+        const summary = await runAutoImprovements(env, { botId });
+        for (const improvement of summary.created) {
+          await sendImprovementProposal(env, improvement);
+        }
+        return json(summary);
+      }
+
+      {
+        const match = path.match(/^\/api\/v1\/improvements\/(\d+)\/(switch|reject)$/);
+        if (match && method === "POST") {
+          const id = Number(match[1]);
+          try {
+            if (match[2] === "switch") {
+              return json(await applyImprovementSwitch(env, id));
+            }
+            return json({ improvement: await rejectImprovement(env, id) });
+          } catch (cause) {
+            if (cause instanceof ImprovementError) return error(cause.message, cause.status);
+            throw cause;
+          }
+        }
+      }
+
+      {
+        const match = path.match(/^\/api\/v1\/switches\/(\d+)\/rollback$/);
+        if (match && method === "POST") {
+          const id = Number(match[1]);
+          try {
+            return json(await rollbackSwitch(env, id));
+          } catch (cause) {
+            if (cause instanceof ImprovementError) return error(cause.message, cause.status);
+            throw cause;
+          }
+        }
+      }
+
       // --- Exchanges ---
       if (path === "/api/v1/exchanges" && method === "GET") {
         const { results } = await env.DB.prepare("SELECT * FROM exchanges ORDER BY id").all<any>();
-        return json(results);
+        // Never ship stored credentials (even encrypted) in the list response:
+        // the UI only needs the account metadata.
+        const safe = (results || []).map((row: any) => {
+          const {
+            api_key,
+            api_secret,
+            passphrase,
+            api_key_enc,
+            api_secret_enc,
+            passphrase_enc,
+            ...rest
+          } = row;
+          return rest;
+        });
+        return json(safe);
+      }
+
+      if (path.match(/^\/api\/v1\/exchanges\/(\d+)\/balance$/)) {
+        const id = Number(path.match(/^\/api\/v1\/exchanges\/(\d+)\/balance$/)?.[1]);
+        const account = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
+          .bind(id)
+          .first<ExchangeAccount>();
+        if (!account) return error("Exchange account not found", 404);
+        try {
+          const balance = await fetchBalance(account, env);
+          return json({ id, balance, quote: "USDT" });
+        } catch (cause) {
+          return error(cause instanceof Error ? cause.message : "Не удалось получить баланс", 502);
+        }
       }
 
       if (path.match(/^\/api\/v1\/exchanges\/(\d+)$/)) {
@@ -393,17 +828,14 @@ export default {
           .first<any>();
         if (!account) return error("Exchange account not found", 404);
         
-        // Decrypt sensitive data
-        if (account.api_key) {
-          account.api_key = maskSecret(await decryptSecret(account.api_key, env.ENCRYPTION_KEY));
-        }
-        if (account.api_secret) {
-          account.api_secret = maskSecret(await decryptSecret(account.api_secret, env.ENCRYPTION_KEY));
-        }
-        if (account.passphrase) {
-          account.passphrase = maskSecret(await decryptSecret(account.passphrase, env.ENCRYPTION_KEY));
-        }
-        
+        // Credentials are never returned by the API: the UI only needs the
+        // account metadata (list and single-account views alike).
+        delete account.api_key;
+        delete account.api_secret;
+        delete account.passphrase;
+        delete account.api_key_enc;
+        delete account.api_secret_enc;
+        delete account.passphrase_enc;
         return json(account);
       }
 
@@ -676,11 +1108,37 @@ export default {
         }
         
         if (method === "DELETE") {
-          const deleted = await env.DB.prepare("DELETE FROM bots WHERE id = ?")
+          const bot = await env.DB.prepare("SELECT id, name FROM bots WHERE id = ?")
             .bind(id)
-            .run();
-          if (!deleted.success) return error("Failed to delete bot");
-          await logEvent(env, "info", `Bot удален`, id);
+            .first<{ id: number; name: string }>();
+          if (!bot) return error("Bot not found", 404);
+          // trades.bot_id is a FOREIGN KEY to bots(id), so the bot cannot be
+          // deleted while its trades point at it. History stays: trades and
+          // positions are detached (bot_id = NULL), bot-owned bookkeeping is
+          // removed, then the bot row itself is deleted — all in one batch.
+          try {
+            await env.DB.batch([
+              env.DB.prepare("UPDATE trades SET bot_id = NULL WHERE bot_id = ?").bind(id),
+              env.DB.prepare("UPDATE positions SET bot_id = NULL WHERE bot_id = ?").bind(id),
+              env.DB.prepare("UPDATE strategy_lessons SET bot_id = NULL WHERE bot_id = ?").bind(id),
+              env.DB.prepare("UPDATE strategy_suggestions SET bot_id = NULL WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM signals WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM events WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM bot_analyses WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM bot_strategy_switches WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM strategy_improvements WHERE bot_id = ?").bind(id),
+              env.DB.prepare("DELETE FROM bots WHERE id = ?").bind(id),
+            ]);
+          } catch (cause) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            return error(`Не удалось удалить бота: ${message}`, 409);
+          }
+          await logEvent(
+            env,
+            "info",
+            `Бот «${bot.name}» (#${id}) удалён: сделки и позиции сохранены без привязки к боту`,
+            null,
+          );
           return json({ success: true });
         }
       }
@@ -731,8 +1189,10 @@ export default {
           stats: stats.stats,
           losing_trades: stats.losers,
           losing_trades_total: stats.losers.length,
+          closed_trades_total: stats.stats.closed,
+          min_closed_trades: MIN_CLOSED_TRADES,
           min_losing_trades: MIN_LOSING_TRADES,
-          can_analyze: stats.losers.length >= MIN_LOSING_TRADES,
+          can_analyze: stats.stats.closed >= MIN_CLOSED_TRADES && stats.losers.length >= MIN_LOSING_TRADES,
           lessons,
           suggestions,
           active_lessons: await activeLessonTexts(env, owner),
@@ -740,7 +1200,7 @@ export default {
       }
 
       // --- Bot lessons ---
-      if (path.match(/^\/api\/v1\/bots\/(\d+)\/lessons$/)) {
+      if (path.match(/^\/api\/v1\/bots\/(\d+)\/lessons$/) && method === "GET") {
         const botId = Number(path.match(/^\/api\/v1\/bots\/(\d+)\/lessons$/)?.[1]);
         const bot = await env.DB.prepare("SELECT strategy_id FROM bots WHERE id = ?")
           .bind(botId)
@@ -748,6 +1208,110 @@ export default {
         const owner: LessonOwner = { strategyId: bot?.strategy_id ?? null, botId };
         const [lessons, suggestions] = await Promise.all([listLessons(env, owner), listSuggestions(env, owner, 5)]);
         return json({ lessons, suggestions, active_lessons: await activeLessonTexts(env, owner) });
+      }
+
+      if (path.match(/^\/api\/v1\/bots\/(\d+)\/lessons$/) && method === "POST") {
+        const botId = Number(path.match(/^\/api\/v1\/bots\/(\d+)\/lessons$/)?.[1]);
+        const body = (await request.json().catch(() => ({}))) as { text?: string };
+        const bot = await env.DB.prepare("SELECT strategy_id FROM bots WHERE id = ?")
+          .bind(botId)
+          .first<{ strategy_id: number | null }>();
+        if (!bot) return error("Бот не найден", 404);
+        const owner: LessonOwner = { strategyId: bot.strategy_id ?? null, botId };
+        try {
+          const lesson = await addLesson(env, owner, String(body.text || ""), {
+            source: "manual",
+            status: "active",
+          });
+          return json(lesson, 201);
+        } catch (cause) {
+          return error(cause instanceof Error ? cause.message : "Не удалось добавить урок", 400);
+        }
+      }
+
+      // --- Lessons by id ---
+      if (path.match(/^\/api\/v1\/lessons\/(\d+)$/)) {
+        const id = Number(path.match(/^\/api\/v1\/lessons\/(\d+)$/)?.[1]);
+        if (method === "PATCH" || method === "PUT") {
+          const body = (await request.json().catch(() => ({}))) as {
+            status?: "proposed" | "active" | "disabled";
+            text?: string;
+          };
+          const lesson = await updateLesson(env, id, body);
+          if (!lesson) return error("Урок не найден", 404);
+          return json(lesson);
+        }
+        if (method === "DELETE") {
+          const deleted = await deleteLesson(env, id);
+          if (!deleted) return error("Урок не найден", 404);
+          return json({ ok: true });
+        }
+      }
+
+      // --- Suggestions ---
+      if (path.match(/^\/api\/v1\/suggestions\/(\d+)$/) && method === "POST") {
+        const id = Number(path.match(/^\/api\/v1\/suggestions\/(\d+)$/)?.[1]);
+        const body = (await request.json().catch(() => ({}))) as { status?: string };
+        if (body.status !== "rejected") {
+          return error("Поддерживается только отклонение предложения", 400);
+        }
+        const suggestion = await setSuggestionStatus(env, id, "rejected");
+        if (!suggestion) return error("Предложение не найдено или уже обработано", 404);
+        return json(suggestion);
+      }
+
+      if (path.match(/^\/api\/v1\/suggestions\/(\d+)\/apply$/) && method === "POST") {
+        const id = Number(path.match(/^\/api\/v1\/suggestions\/(\d+)\/apply$/)?.[1]);
+        const suggestion = await env.DB.prepare("SELECT * FROM strategy_suggestions WHERE id = ?")
+          .bind(id)
+          .first<any>();
+        if (!suggestion) return error("Предложение не найдено", 404);
+        if (suggestion.status !== "proposed") {
+          return error("Предложение уже обработано", 409);
+        }
+        // A bot-owned suggestion may not name a strategy: fall back to the
+        // strategy that bot trades.
+        let strategyId = suggestion.strategy_id ? Number(suggestion.strategy_id) : null;
+        if (!strategyId && suggestion.bot_id) {
+          const bot = await env.DB.prepare("SELECT strategy_id FROM bots WHERE id = ?")
+            .bind(suggestion.bot_id)
+            .first<{ strategy_id: number | null }>();
+          strategyId = bot?.strategy_id ?? null;
+        }
+        if (!strategyId) return error("У предложения нет стратегии для применения", 400);
+        const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+          .bind(strategyId)
+          .first<any>();
+        if (!strategy) return error("Стратегия не найдена", 404);
+        const before = mergeConfig(strategy.params);
+        let changes: any[] = [];
+        try {
+          changes = JSON.parse(suggestion.changes || "[]");
+        } catch {
+          return error("Повреждённые данные предложения", 500);
+        }
+        const params = applyChanges(before, changes);
+        const updated = await env.DB.prepare(
+          "UPDATE strategies SET params = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+        )
+          .bind(JSON.stringify(params), strategyId)
+          .first<any>();
+        if (!updated) return error("Не удалось применить предложение", 500);
+        await env.DB.prepare(
+          "UPDATE strategy_suggestions SET status = 'applied', resolved_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+          .bind(id)
+          .run();
+        await recordVersion(
+          env,
+          strategyId,
+          params,
+          "ai_suggestion",
+          describeChanges(diffConfigs(before, params), 6),
+          strategy.name,
+        );
+        await logEvent(env, "info", `Стратегия «${strategy.name}»: применено предложение ИИ #${id}`, null);
+        return json({ ok: true, strategy_id: strategyId, params, changes });
       }
 
       // --- Bot auto-selection ---
@@ -808,6 +1372,69 @@ export default {
         const { results } = await env.DB.prepare("SELECT * FROM trades ORDER BY created_at DESC LIMIT 100").all<any>();
         return json(results);
       }
+
+      // --- Manual trade from «Портфель» ---
+      // The buttons were dead: the UI posted here and got the 404 fallback.
+      if (path === "/api/v1/manual/trade" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          exchange_account_id?: number | string;
+          symbol?: string;
+          side?: string;
+          quote_amount?: number | string;
+          base_amount?: number | string;
+          price?: number | string | null;
+          order_type?: string;
+          stop_loss?: number | string | null;
+          take_profit?: number | string | null;
+          reason?: string;
+        };
+        const accountId = Number(body.exchange_account_id);
+        if (!Number.isFinite(accountId) || accountId <= 0) {
+          return error("Выберите биржевой аккаунт", 400);
+        }
+        const account = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
+          .bind(accountId)
+          .first<ExchangeAccount>();
+        if (!account) return error("Биржевой аккаунт не найден", 404);
+        const side = body.side === "sell" ? "sell" : body.side === "buy" ? "buy" : null;
+        if (!side) return error("Сторона сделки должна быть buy или sell", 400);
+        if (!String(body.symbol || "").trim()) return error("Не указан символ", 400);
+
+        const optionalNumber = (value: unknown): number | null => {
+          if (value === null || value === undefined || value === "") return null;
+          const parsed = Number(value);
+          return Number.isFinite(parsed) ? parsed : null;
+        };
+        const input: ManualTradeInput = {
+          symbol: String(body.symbol),
+          side,
+          quote_amount: optionalNumber(body.quote_amount) ?? undefined,
+          base_amount: optionalNumber(body.base_amount) ?? undefined,
+          price: optionalNumber(body.price),
+          order_type: body.order_type === "limit" ? "limit" : "market",
+          stop_loss: optionalNumber(body.stop_loss),
+          take_profit: optionalNumber(body.take_profit),
+          reason: body.reason,
+        };
+        try {
+          const result = await executeManualTrade(env, account, input);
+          return json({ ok: true, ...result });
+        } catch (cause) {
+          return error(cause instanceof Error ? cause.message : "Ручная сделка не прошла", 400);
+        }
+      }
+
+      // --- PnL counter reset (history stays, KPI starts from zero) ---
+      if (path === "/api/v1/pnl/reset" && method === "POST") {
+        const last = await env.DB.prepare("SELECT COALESCE(MAX(id), 0) AS id FROM trades").first<{
+          id: number;
+        }>();
+        const afterTradeId = Number(last?.id || 0);
+        await setSetting(env.DB, "reset_trade_id", String(afterTradeId));
+        await setSetting(env.DB, "pnl_reset_at", new Date().toISOString());
+        await logEvent(env, "warning", `Счётчик PnL сброшен после сделки #${afterTradeId}`);
+        return json({ ok: true, after_trade_id: afterTradeId });
+      }
       if (path === "/api/v1/trades/closed" && method === "GET") {
         const offset = Math.max(0, Number(url.searchParams.get("offset") || "0") || 0);
         const limit = Math.max(1, Math.min(100, Number(url.searchParams.get("limit") || "100") || 100));
@@ -819,9 +1446,21 @@ export default {
         if (symbol) { clauses.push("t.symbol = ?"); binds.push(symbol); }
         if (botId) { clauses.push("t.bot_id = ?"); binds.push(Number(botId)); }
         if (mode) { clauses.push("t.mode = ?"); binds.push(mode === "demo" ? "dry" : mode); }
+        // «С момента сброса» is a real filter, not a no-op: the full reset
+        // zeroes reset_trade_id, the PnL-counter reset stores the last trade id.
+        if (url.searchParams.get("since_reset") === "1") {
+          const resetRow = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+            .bind("reset_trade_id")
+            .first<{ value: string }>();
+          clauses.push("t.id > ?");
+          binds.push(Number(resetRow?.value || 0) || 0);
+        }
         const where = clauses.join(" AND ");
         const safeLimit = Math.max(1, Math.min(100, limit));
         const safeOffset = Math.max(0, offset);
+        // Every clause above is a `?` placeholder filled from `binds`; without
+        // `.bind(...binds)` a filtered request (mode=demo/live, symbol, bot)
+        // died with D1 "Wrong number of parameter bindings".
         const { results } = await env.DB.prepare(
           `SELECT t.*, e.price AS entry_price, e.created_at AS entry_created_at, e.cost AS entry_cost,
                   e.amount AS entry_amount, e.fee AS entry_fee_value, e.order_id AS entry_order_id_value,
@@ -833,7 +1472,7 @@ export default {
              LEFT JOIN trade_reviews tr ON tr.trade_id = t.id
             WHERE ${where}
             ORDER BY t.created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
-        ).all<any>();
+        ).bind(...binds).all<any>();
         const items = (results || []).map((t: any) => ({
           id: t.id,
           symbol: String(t.symbol || ""),
@@ -872,9 +1511,11 @@ export default {
           review_score: t.review_score != null ? Number(t.review_score) : null,
           review_verdict: t.review_verdict ?? null,
         }));
+        // The totals follow the same filters — otherwise the «Демо» tab showed
+        // the totals of every trade, live ones included.
         const totals = await env.DB.prepare(
-          `SELECT COUNT(*) AS total, SUM(pnl) AS pnl, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades WHERE status!='open' AND pnl IS NOT NULL`,
-        ).first<any>();
+          `SELECT COUNT(*) AS total, SUM(t.pnl) AS pnl, SUM(CASE WHEN t.pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN t.pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades t WHERE ${where}`,
+        ).bind(...binds).first<any>();
         const gross = Number(totals?.pnl || 0);
         return json({ items, total: Number(totals?.total || 0), totals: { gross, fees: 0, net: gross, wins: Number(totals?.wins || 0), losses: Number(totals?.losses || 0) }, limit, offset });
       }
@@ -886,15 +1527,15 @@ export default {
         const open = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open'").first<{ total: number }>();
         if ((open?.total ?? 0) > 0) return error("Нельзя сбросить статистику при открытых позициях", 409);
         const before: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches"]) {
           const row = await env.DB.prepare(`SELECT COUNT(*) AS total FROM ${table}`).first<{ total: number }>().catch(() => ({ total: 0 }));
           before[table] = Number(row?.total || 0);
         }
-        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "signals", "events", "positions", "trades"]) {
+        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "signals", "events", "positions", "trades"]) {
           await env.DB.prepare(`DELETE FROM ${table}`).run().catch(() => undefined);
         }
         const removed: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches"]) {
           removed[table] = before[table] || 0;
         }
         await setSetting(env.DB, "reset_trade_id", "0");
@@ -917,12 +1558,55 @@ export default {
       }
 
       // --- Backtest compatibility ---
+      // Bybit is the primary history venue, but from some Cloudflare locations
+      // it answers with an empty body (region block) for every pair. Fall back
+      // to OKX for those pairs instead of dropping them as "no data"; a venue
+      // that failed outright is skipped for the rest of this request so the
+      // 50-request invocation budget isn't spent on repeated refusals.
+      const backtestVenues = ["bybit", "mexc", "okx"];
+      const loadBacktestCandles = async (
+        symbol: string,
+        limit: number,
+      ): Promise<{ candles: Awaited<ReturnType<typeof fetchCandleHistory>>; venue: string; notes: string[] }> => {
+        let best: Awaited<ReturnType<typeof fetchCandleHistory>> = [];
+        let bestVenue = "";
+        let lastError = "";
+        const notes: string[] = [];
+        for (const venue of backtestVenues) {
+          try {
+            const candles = await fetchCandleHistory(venue, symbol, "1h", limit);
+            notes.push(`${venue}: ${candles.length} баров`);
+            if (candles.length > best.length) {
+              best = candles;
+              bestVenue = venue;
+            }
+            // A partial page-walk (venue rate limit) is usable, but another
+            // venue may still fill the requested window — keep the longest.
+            if (candles.length >= Math.max(150, Math.min(limit, 2000) - 10)) {
+              return { candles, venue, notes };
+            }
+            lastError = `${venue}: получено баров ${candles.length}`;
+          } catch (cause) {
+            const message = cause instanceof Error ? cause.message : String(cause);
+            notes.push(`${venue}: ${message.slice(0, 120)}`);
+            lastError = message;
+          }
+        }
+        if (best.length) return { candles: best, venue: bestVenue, notes };
+        if (lastError) throw new Error(lastError);
+        return { candles: [], venue: "", notes };
+      };
+
       if (path === "/api/v1/backtest/load" && method === "POST") {
-        const body = await request.json().catch(() => ({})) as { symbol?:string; days?:number };
+        const body = await request.json().catch(() => ({})) as { symbol?:string; days?:number; exchange?:string };
         const symbol = body.symbol || "BTC/USDT";
         const days = body.days || 30;
-        const candles = await fetchCandleHistory("bybit", symbol, "1h", Math.min(Math.max(days*24+120,150),2280));
-        return json({ symbol, days, complete: candles.length >= 150, cached:false, bars:candles.length, added:candles.length, progress:candles.length>=150?100:Math.floor(candles.length/2.28), candles:[], btcCandles:[] });
+        const loaded = await loadBacktestCandles(
+          symbol,
+          Math.min(Math.max(days*24+120,150),2280),
+        );
+        const candles = loaded.candles;
+        return json({ symbol, days, exchange: loaded.venue, venues: loaded.notes, complete: candles.length >= 150, cached:false, bars:candles.length, added:candles.length, progress:candles.length>=150?100:Math.floor(candles.length/2.28), candles:[], btcCandles:[] });
       }
       if (path === "/api/v1/backtest/run" && method === "POST") {
         const body = await request.json().catch(() => ({})) as { symbols?:string[]; symbol?:string; days?:number; balance?:number; use4h?:boolean; strategy_id?:number; config_override?:any };
@@ -938,16 +1622,284 @@ export default {
           rawConfig = strategy?.params ? strategy.params : {};
         }
         for (const symbol of symbols) {
-          const candles = await fetchCandleHistory("bybit", symbol, "1h", Math.min(Math.max(days*24+120,150),2280));
+          let candles: Awaited<ReturnType<typeof fetchCandleHistory>>;
+          try {
+            candles = (await loadBacktestCandles(
+              symbol,
+              Math.min(Math.max(days*24+120,150),2280),
+            )).candles;
+          } catch {
+            continue;
+          }
           if (candles.length < 150) continue;
-          const btcCandles = symbol === "BTC/USDT" ? candles : await fetchCandleHistory("bybit", "BTC/USDT", "1h", candles.length);
-          const report = backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles });
+          let btcCandles = candles;
+          if (symbol !== "BTC/USDT") {
+            try {
+              btcCandles = (await loadBacktestCandles(
+                "BTC/USDT",
+                candles.length,
+              )).candles;
+            } catch {
+              btcCandles = [];
+            }
+          }
+          const report = await backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles, env });
           reports.push(report);
         }
         const summary = summarizeBacktest(reports, balance);
         const trades = reports.flatMap(r=>r.trades).sort((a,b)=>a.entry_ts-b.entry_ts);
         const perSymbol = reports.map(r=>({ symbol:r.symbol,bars:r.bars,from:r.from,to:r.to,stats:r.stats }));
         return json({ label:"Backtest", balance, days, use4h:body.use4h!==false, fee_pct:0.1, symbols:reports.map(r=>r.symbol), missing:symbols.filter(s=>!reports.some(r=>r.symbol===s)), short:[], stats:{...summary.stats, symbols:reports.length, days}, equity_curve:summary.equity_curve, per_symbol:perSymbol, trades });
+      }
+
+      // --- Self-improving optimizer (the client drives it one step per request) ---
+      // A single worker invocation only has CPU for one 4-coin replay, so the
+      // worker owns the session, the scoring and the AI, and the browser runs
+      // the baseline/proposed replays and reports the numbers back.
+      if (path === "/api/v1/backtest/optimize/start" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          strategy_id?: number | string;
+          symbols?: unknown;
+          days?: number | string;
+          balance?: number | string;
+          use4h?: boolean;
+          max_iterations?: number | string;
+        };
+        const strategyId = Number(body.strategy_id);
+        if (!Number.isFinite(strategyId) || strategyId <= 0) {
+          return error("Не указана стратегия", 400);
+        }
+        const strategy = await env.DB.prepare("SELECT id, name FROM strategies WHERE id = ?")
+          .bind(strategyId)
+          .first<{ id: number; name: string }>();
+        if (!strategy) return error("Стратегия не найдена", 404);
+        const symbols = Array.isArray(body.symbols)
+          ? body.symbols.map(String).filter(Boolean).slice(0, OPTIMIZE_LIMITS.symbols)
+          : [];
+        if (!symbols.length) return error("Выберите хотя бы одну монету", 400);
+        const days = Math.min(Math.max(Number(body.days) || 90, 7), 365);
+        const balance = Math.max(Number(body.balance) || 1000, 10);
+        const maxIterations = Math.min(
+          Math.max(Math.round(Number(body.max_iterations) || OPTIMIZE_DEFAULTS.max_iterations), 1),
+          OPTIMIZE_LIMITS.max_iterations,
+        );
+        const session = await createSession(env, strategyId, {
+          strategy_name: strategy.name,
+          symbols,
+          days,
+          balance,
+          use4h: body.use4h !== false,
+          max_iterations: maxIterations,
+          min_trades: OPTIMIZE_DEFAULTS.min_trades,
+        });
+        return json({ session: publicSession(session) }, 201);
+      }
+
+      if (path === "/api/v1/backtest/optimize/propose" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { session_id?: number | string };
+        const session = await loadSession(env, Number(body.session_id));
+        if (!session) return error("Сессия не найдена", 404);
+        if (session.status === "applied") return error("Сессия уже применена", 409);
+        try {
+          const proposal = await proposeNext(env, session);
+          if (!proposal.stop) {
+            session.pending = {
+              iteration: proposal.iteration,
+              params: proposal.params,
+              changes: proposal.changes,
+              rationale: proposal.rationale,
+            };
+            await saveSession(env, session);
+          }
+          return json(proposal);
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          // Groq's per-minute cap is a normal step in a long loop: the UI waits
+          // for `retry_after` seconds and asks again.
+          if (/429|rate limit|too many requests|quota/i.test(message)) {
+            const wait = Number(/(\d+(?:\.\d+)?)\s*s\b/i.exec(message)?.[1] ?? 15);
+            return new Response(
+              JSON.stringify({
+                success: false,
+                error: message,
+                retry_after: Math.min(60, Math.max(5, Math.round(wait))),
+              }),
+              { status: 429, headers: { "Content-Type": "application/json", ...CORS } },
+            );
+          }
+          return error(message, 502);
+        }
+      }
+
+      if (path === "/api/v1/backtest/optimize/report" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          session_id?: number | string;
+          iteration?: number | string;
+          stats?: any;
+          per_symbol?: any;
+          exit_kinds?: any;
+        };
+        const session = await loadSession(env, Number(body.session_id));
+        if (!session) return error("Сессия не найдена", 404);
+        const iteration = Number(body.iteration);
+        if (!Number.isFinite(iteration) || iteration < 0) {
+          return error("Не указана итерация", 400);
+        }
+        const rawStats = body.stats || {};
+        if (!Number.isFinite(Number(rawStats.trades))) {
+          return error("Отчёт без статистики сделок", 400);
+        }
+        const cleanStats: BacktestReport["stats"] = {
+          trades: Number(rawStats.trades) || 0,
+          wins: Number(rawStats.wins) || 0,
+          losses: Number(rawStats.losses) || 0,
+          win_rate: Number(rawStats.win_rate) || 0,
+          gross_pnl: Number(rawStats.gross_pnl) || 0,
+          fees: Number(rawStats.fees) || 0,
+          net_pnl: Number(rawStats.net_pnl) || 0,
+          net_pnl_pct: Number(rawStats.net_pnl_pct) || 0,
+          max_drawdown_pct: Number(rawStats.max_drawdown_pct) || 0,
+          avg_bars: Number(rawStats.avg_bars) || 0,
+          avg_win_pct: Number(rawStats.avg_win_pct) || 0,
+          avg_loss_pct: Number(rawStats.avg_loss_pct) || 0,
+          profit_factor:
+            rawStats.profit_factor === null || rawStats.profit_factor === undefined
+              ? null
+              : Number(rawStats.profit_factor) || 0,
+          blocked_by_4h: Number(rawStats.blocked_by_4h) || 0,
+          setups: Number(rawStats.setups) || 0,
+        };
+        const perSymbol = Array.isArray(body.per_symbol)
+          ? body.per_symbol.slice(0, OPTIMIZE_LIMITS.symbols).map((row: any) => ({
+              symbol: String(row?.symbol || ""),
+              trades: Number(row?.trades) || 0,
+              win_rate: Number(row?.win_rate) || 0,
+              net_pnl_pct: Number(row?.net_pnl_pct) || 0,
+              max_drawdown_pct: Number(row?.max_drawdown_pct) || 0,
+            }))
+          : [];
+        const kinds = body.exit_kinds || {};
+        const exitKinds: OptimizeAttempt["exit_kinds"] = {
+          stop: Number(kinds.stop) || 0,
+          target: Number(kinds.target) || 0,
+          indicator: Number(kinds.indicator) || 0,
+          end: Number(kinds.end) || 0,
+        };
+
+        // A retried request must not append a second attempt: same iteration,
+        // same row.
+        const existingIndex = session.attempts.findIndex((a) => a.iteration === iteration);
+        const existing = existingIndex >= 0 ? session.attempts[existingIndex] : null;
+        let params: StrategyConfig;
+        let changes: any[] = [];
+        let rationale = "Исходная версия";
+        if (iteration === 0) {
+          const strategy = await env.DB.prepare("SELECT params FROM strategies WHERE id = ?")
+            .bind(session.strategy_id)
+            .first<{ params: string }>();
+          params = mergeConfig(strategy?.params ?? {});
+        } else if (session.pending && session.pending.iteration === iteration) {
+          params = session.pending.params;
+          changes = session.pending.changes;
+          rationale = session.pending.rationale;
+        } else if (existing) {
+          params = existing.params;
+          changes = existing.changes;
+          rationale = existing.rationale;
+        } else {
+          return error("Для этой итерации нет предложения ИИ", 409);
+        }
+
+        const score = scoreStats(cleanStats, session.settings.min_trades);
+        const met = targetMet(cleanStats, session.settings.min_trades);
+        const attempt: OptimizeAttempt = {
+          iteration,
+          rationale,
+          changes,
+          params,
+          stats: cleanStats,
+          per_symbol: perSymbol,
+          exit_kinds: exitKinds,
+          score,
+          target_met: met,
+          created_at: existing?.created_at ?? new Date().toISOString(),
+        };
+        if (existingIndex >= 0) session.attempts[existingIndex] = attempt;
+        else session.attempts.push(attempt);
+        session.attempts.sort((a, b) => a.iteration - b.iteration);
+        session.pending = null;
+        const best = bestAttempt(session);
+        session.best_iteration = best ? best.iteration : null;
+        if (met || session.attempts.length > session.settings.max_iterations) {
+          session.status = "done";
+        }
+        await saveSession(env, session);
+        return json({
+          session: publicSession(session),
+          target_met: met,
+          is_best: best ? best.iteration === iteration : false,
+        });
+      }
+
+      if (path === "/api/v1/backtest/optimize/apply" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          session_id?: number | string;
+          iteration?: number | string;
+        };
+        const session = await loadSession(env, Number(body.session_id));
+        if (!session) return error("Сессия не найдена", 404);
+        const requested = body.iteration !== undefined && body.iteration !== null
+          ? Number(body.iteration)
+          : session.best_iteration;
+        const attempt = session.attempts.find((a) => a.iteration === requested);
+        if (!attempt) return error("Итерация не найдена", 404);
+        const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+          .bind(session.strategy_id)
+          .first<any>();
+        if (!strategy) return error("Стратегия не найдена", 404);
+        const params = mergeConfig(attempt.params);
+        const updated = await env.DB.prepare(
+          "UPDATE strategies SET params = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+        )
+          .bind(JSON.stringify(params), session.strategy_id)
+          .first<any>();
+        if (!updated) return error("Не удалось применить параметры", 500);
+        const note = `Авто-улучшение: итерация #${attempt.iteration} (оценка ${attempt.score.toFixed(2)})`;
+        await recordVersion(env, session.strategy_id, params, "optimizer", note, strategy.name);
+        session.status = "applied";
+        session.applied_iteration = attempt.iteration;
+        await saveSession(env, session);
+        await logEvent(env, "info", `Стратегия «${strategy.name}»: ${note}`, null);
+        return json({
+          ok: true,
+          note: `${note}. Вернуть прежние параметры можно в истории версий.`,
+          strategy: { ...updated, params: mergeConfig(updated.params) },
+        });
+      }
+
+      if (path === "/api/v1/backtest/optimize/stop" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { session_id?: number | string };
+        const session = await loadSession(env, Number(body.session_id));
+        if (!session) return error("Сессия не найдена", 404);
+        if (session.status !== "applied") session.status = "stopped";
+        session.pending = null;
+        await saveSession(env, session);
+        return json({ session: publicSession(session) });
+      }
+
+      if (path === "/api/v1/backtest/optimize" && method === "GET") {
+        const strategyId = Number(url.searchParams.get("strategy_id"));
+        if (!Number.isFinite(strategyId) || strategyId <= 0) {
+          return error("Не указана стратегия", 400);
+        }
+        return json({ sessions: await listSessions(env, strategyId, 10) });
+      }
+
+      if (path.match(/^\/api\/v1\/backtest\/optimize\/(\d+)$/) && method === "GET") {
+        const id = Number(path.match(/^\/api\/v1\/backtest\/optimize\/(\d+)$/)?.[1]);
+        const session = await loadSession(env, id);
+        if (!session) return error("Сессия не найдена", 404);
+        return json({ session: publicSession(session) });
       }
 
       // --- Positions ---
@@ -962,7 +1914,69 @@ export default {
         return json(results);
       }
 
+      // --- Close one open position at the market («Портфель» → «Закрыть») ---
+      // The portfolio page has always called this path, but the route was
+      // never wired here: the click got the fallback 404 and the position
+      // stayed open. The sell itself goes through the engine path
+      // (entry link, fees, net PnL, Telegram) via closePositionManually.
+      const positionClose = path.match(/^\/api\/v1\/positions\/(\d+)\/close$/);
+      if (positionClose && method === "POST") {
+        try {
+          const result = await closePositionManually(env, Number(positionClose[1]));
+          return json({ ok: true, ...result });
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          if (/не найдена/i.test(message)) return error(message, 404);
+          return error(message, 502);
+        }
+      }
+
+      // --- Edit the stop/target of one open position ---
+      // Same story as /close: the button existed in the UI, the route did not.
+      const positionLevels = path.match(/^\/api\/v1\/positions\/(\d+)\/levels$/);
+      if (positionLevels && method === "PUT") {
+        if (!request) return error("Invalid request: Request object is missing", 400);
+        const id = Number(positionLevels[1]);
+        const body = (await request.json().catch(() => ({}))) as {
+          stop_loss?: number | string | null;
+          take_profit?: number | string | null;
+        };
+        const position = await env.DB.prepare(
+          "SELECT id, avg_price, status FROM positions WHERE id = ?",
+        )
+          .bind(id)
+          .first<{ id: number; avg_price: number; status: string }>();
+        if (!position) return error("Position not found", 404);
+        if (position.status !== "open") return error("Позиция уже закрыта", 409);
+        const stop = Number(body.stop_loss);
+        const target = Number(body.take_profit);
+        if (!(stop > 0) || !(target > 0)) {
+          return error("Укажите и стоп-лосс, и тейк-профит — позиция не должна оставаться без защиты", 400);
+        }
+        const entry = Number(position.avg_price);
+        if (!(stop < entry)) return error("Стоп-лосс должен быть ниже цены входа", 400);
+        if (!(target > entry)) return error("Тейк-профит должен быть выше цены входа", 400);
+        await env.DB.prepare(
+          "UPDATE positions SET stop_loss = ?, take_profit = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        )
+          .bind(stop, target, id)
+          .run();
+        await logEvent(env, "info", `Уровни позиции #${id} обновлены: стоп ${stop}, тейк ${target}`, null);
+        return json({ ok: true, id, stop_loss: stop, take_profit: target });
+      }
+
       // --- Trading signals ---
+      if (path === "/api/v1/signals/parse" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { text?: string };
+        const text = String(body.text || "");
+        if (!text.trim()) return error("Пустой текст сигнала", 400);
+        try {
+          return json({ raw: text, parsed: parseSignal(text) });
+        } catch (cause) {
+          return error(cause instanceof Error ? cause.message : "Не удалось разобрать сигнал", 400);
+        }
+      }
+
       if (path === "/api/v1/signals" && method === "GET") {
         const { results } = await env.DB.prepare(
           `SELECT s.*, b.name as bot_name, NULL as position_symbol
@@ -1104,7 +2118,7 @@ export default {
         return json(settings);
       }
 
-      if (path === "/api/v1/settings" && method === "POST") {
+      if (path === "/api/v1/settings" && (method === "POST" || method === "PUT")) {
         if (!request) {
           return error("Invalid request: Request object is missing", 400);
         }
@@ -1113,6 +2127,111 @@ export default {
           await setSetting(env.DB, key, value);
         }
         return json({ success: true });
+      }
+
+      // --- Telegram management + notification toggles ---
+      if (path === "/api/v1/telegram/status" && method === "GET") {
+        const chatId = await adminChatId(env);
+        if (!env.TELEGRAM_BOT_TOKEN) {
+          return json({
+            bot: null,
+            webhook: null,
+            admin_chat_id: chatId || null,
+            error: "TELEGRAM_BOT_TOKEN не задан в окружении воркера",
+          });
+        }
+        let bot: any = null;
+        let webhook: any = null;
+        let failure: string | undefined;
+        try {
+          const me = await tgApi(env, "getMe");
+          if (me?.ok) bot = me.result ?? null;
+          else failure = me?.description || "Telegram не вернул данные бота";
+        } catch (cause) {
+          failure = cause instanceof Error ? cause.message : "Не удалось связаться с Telegram";
+        }
+        try {
+          const info = await tgApi(env, "getWebhookInfo");
+          if (info?.ok) webhook = info.result ?? null;
+        } catch {
+          // The bot identity is the useful part; the webhook block can be empty.
+        }
+        return json({
+          bot,
+          webhook,
+          admin_chat_id: chatId || null,
+          ...(failure ? { error: failure } : {}),
+        });
+      }
+
+      if (path === "/api/v1/notify" && method === "GET") {
+        const state = await notifySettings(env);
+        return json({
+          kinds: NOTIFY_KINDS.map((kind) => ({
+            kind,
+            enabled: state[kind],
+            ...NOTIFY_LABELS[kind],
+          })),
+        });
+      }
+
+      if (path === "/api/v1/notify" && method === "PUT") {
+        const body = (await request.json().catch(() => ({}))) as { kind?: string; enabled?: boolean };
+        const kind = String(body.kind || "") as NotifyKind;
+        if (!NOTIFY_KINDS.includes(kind)) return error("Неизвестный тип уведомления", 400);
+        const enabled = Boolean(body.enabled);
+        await setNotifySetting(env, kind, enabled);
+        return json({ ok: true, kind, enabled });
+      }
+
+      if (path === "/api/v1/telegram/test" && method === "POST") {
+        const chatId = await adminChatId(env);
+        if (!chatId) {
+          return json({
+            ok: false,
+            chat_id: "",
+            error: "Чат не привязан: откройте бота в Telegram и нажмите /start",
+          });
+        }
+        try {
+          await tgSendStrict(
+            env,
+            chatId,
+            "✅ <b>Spot Trader AI</b>\nТестовое сообщение доставлено — уведомления работают.",
+          );
+          return json({ ok: true, chat_id: chatId });
+        } catch (cause) {
+          return json({
+            ok: false,
+            chat_id: chatId,
+            error: cause instanceof Error ? cause.message : "Telegram не доставил сообщение",
+          });
+        }
+      }
+
+      if (path === "/api/v1/telegram/register-webhook" && method === "POST") {
+        const origin = new URL(request.url).origin;
+        const webhookUrl = `${origin}/api/v1/telegram/webhook`;
+        try {
+          const payload: Record<string, unknown> = {
+            url: webhookUrl,
+            allowed_updates: ["message", "callback_query"],
+          };
+          if (env.TELEGRAM_WEBHOOK_SECRET) payload.secret_token = env.TELEGRAM_WEBHOOK_SECRET;
+          const result = await tgApi(env, "setWebhook", payload);
+          await logEvent(
+            env,
+            result?.ok ? "info" : "error",
+            `Telegram webhook: ${webhookUrl} — ${result?.description || (result?.ok ? "ok" : "ошибка")}`,
+          );
+          return json({
+            ok: Boolean(result?.ok),
+            description: result?.description ?? null,
+            url: webhookUrl,
+          });
+        } catch (cause) {
+          return error(cause instanceof Error ? cause.message : "Не удалось зарегистрировать webhook", 502);
+        }
       }
 
       // --- AI chat ---
@@ -1230,6 +2349,21 @@ async function scheduledTick(env: Env): Promise<void> {
     // event log; a copy per minute would only push real events out of the
     // 100-row `events` window.
     void result;
+    // Automatic strategy review: checks its own 10-closed/3-losing/24h gates
+    // and only calls the AI when a bot is actually due. It runs in the same
+    // invocation as the cycle, so leave enough of the 50-request budget for
+    // the analysis, Telegram card and exits of the next tick.
+    if (subrequestBudgetLeft() >= 12) {
+      try {
+        const improved = await runAutoImprovements(env);
+        for (const improvement of improved.created) {
+          await sendImprovementProposal(env, improvement);
+        }
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        await logEvent(env, "warning", `Автоулучшение стратегий не выполнено: ${message}`.slice(0, 500), null);
+      }
+    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await logEvent(env, "error", `Цикл по расписанию упал: ${message}`.slice(0, 2000), null);

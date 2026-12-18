@@ -114,14 +114,62 @@ export interface SignalContext {
 }
 
 const RED_FLAGS = [
-  "chasing — цена уже ушла > 3 % от быстрой EMA или у 24-барного максимума: вход после движения, а не перед ним",
+  "chasing — цена ушла > 3 % ВЫШЕ быстрой EMA (ema_distance_pct > +3) или стоит у 24-барного максимума (range_position ≥ 0.95): вход после движения. Цена НИЖЕ EMA — это не chasing",
   "falling_knife — падение ускоряется (RSI падает, 3+ красных свечи подряд, цена ниже обеих EMA): покупка против импульса",
   "no_trend — быстрая EMA ниже медленной и нет признаков разворота (RSI < 45, MACD отрицательный): сетап против тренда",
   "exhaustion — RSI > 72 или цена у верхней полосы Боллинджера после резкого роста: покупка на пике",
   "volume_dry — объём ниже среднего при росте цены: движение без участия покупателей",
-  "bad_rr — стоп дальше, чем тейк / 1.5, или стоп внутри шума (< 0.5 ATR)",
+  "bad_rr — стоп дальше тейка (награда/риск < 1) или стоп внутри шума (< 0.5 ATR)",
   "lesson — сетап нарушает урок из списка",
 ] as const;
+
+const KNOWN_FLAGS = new Set(["chasing", "falling_knife", "no_trend", "exhaustion", "volume_dry", "bad_rr", "lesson"]);
+
+/**
+ * Verify model-provided red flags against the numbers the model was given.
+ * The model occasionally invents a direction (e.g. calls a coin 25 % BELOW
+ * its EMA "chasing") or misreads a strategy's R:R. A flag that the numbers do
+ * not support is dropped before it can veto a valid setup.
+ */
+export function cleanAiFlags(
+  rawFlags: string[],
+  signal: TradeSignal,
+  config: StrategyConfig,
+  market: MarketContext | null,
+): { flags: string[]; removed: string[] } {
+  const flags: string[] = [];
+  const removed: string[] = [];
+  for (const raw of rawFlags) {
+    const name = String(raw).trim().toLowerCase().match(/^[a-z_]+/)?.[0] ?? "";
+    if (!KNOWN_FLAGS.has(name) || flags.includes(name)) continue;
+    let keep = true;
+    if (name === "volume_dry" && config.kind === "adaptive") {
+      // AdaptiveTrend has no volume condition — don't veto on an unused indicator.
+      keep = false;
+    } else if (name === "chasing" && market) {
+      const emaDist = market.ema_distance_pct;
+      const nearHigh = market.range_position !== null && market.range_position >= 0.95;
+      const aboveEma = emaDist !== null && emaDist > 3;
+      // Only drop when we have the EMA distance and it clearly contradicts the flag.
+      if (emaDist !== null && !aboveEma && !nearHigh) keep = false;
+    } else if (name === "bad_rr") {
+      const entry = Number(signal.entry);
+      const stop = Number(signal.stop_loss);
+      const target = Number(signal.take_profit);
+      if (Number.isFinite(entry) && entry > 0 && Number.isFinite(stop) && Number.isFinite(target)) {
+        const stopDist = Math.abs(entry - stop);
+        const targetDist = Math.abs(target - entry);
+        const atr = Number(signal.features?.atr ?? signal.features?.atr4h);
+        const insideNoise = Number.isFinite(atr) && atr > 0 && stopDist < 0.5 * atr;
+        // Keep bad_rr only when reward < risk or the stop really sits inside noise.
+        if (!insideNoise && stopDist > 0 && targetDist / stopDist >= 1) keep = false;
+      }
+    }
+    if (keep) flags.push(name);
+    else removed.push(name);
+  }
+  return { flags, removed };
+}
 
 export async function aiConfirmSignal(
   env: Env,
@@ -188,6 +236,7 @@ export async function aiConfirmSignal(
         "Нет такой причины — одобряй. Сомнение без конкретного флага — не причина для отказа.\n\n" +
         "КРАСНЫЕ ФЛАГИ (единственные допустимые причины для hold):\n" +
         RED_FLAGS.map((f, i) => `${i + 1}. ${f}`).join("\n") +
+        (config.kind === "adaptive" ? "\nДля этой стратегии (AdaptiveTrend) флаг volume_dry не применять." : "") +
         "\n\nШКАЛА action:\n" +
         "• buy — флагов нет, либо есть слабый (один, не lesson/bad_rr), который перевешивается остальным. confidence = качество сетапа 0.5…0.85.\n" +
         "• hold — есть хотя бы один явный флаг из списка. confidence = насколько флаг серьёзен 0.5…0.85. В reason назови флаг и число, которое его подтверждает.\n" +
@@ -213,15 +262,24 @@ export async function aiConfirmSignal(
     }
     const parsed = parseJsonObject<any>(content);
     if (!parsed) throw new Error("ИИ вернул ответ без JSON");
-    const action = ["buy", "sell", "hold"].includes(parsed.action) ? parsed.action : "hold";
-    const reason = String(parsed.reason || "").slice(0, 400);
-    const flags = Array.isArray(parsed.flags) ? parsed.flags.map(String).slice(0, 6) : [];
+    let action: string = ["buy", "sell", "hold"].includes(parsed.action) ? parsed.action : "hold";
+    let reason = String(parsed.reason || "").slice(0, 400);
+    let confidence = Math.max(0, Math.min(Number(parsed.confidence) || 0, 0.85));
+    const rawFlags = Array.isArray(parsed.flags) ? parsed.flags.map(String).slice(0, 6) : [];
+    const { flags, removed } = cleanAiFlags(rawFlags, signal, config, context?.market ?? null);
+    const quality = Number.isFinite(Number(parsed.quality)) ? Math.max(0, Math.min(1, Number(parsed.quality))) : undefined;
+    // The model wanted hold solely because of flags the numbers contradict:
+    // approve the setup instead of recording a phantom veto.
+    if (action === "hold" && removed.length > 0 && flags.length === 0) {
+      action = "buy";
+      confidence = Math.max(0.5, Math.min(0.85, quality ?? 0.6));
+      reason = `Флаги (${removed.join(", ")}) не подтверждены числами — сетап одобрен. ${reason}`.slice(0, 400);
+    }
     const lessonMatch = reason.match(/урок\s*№?\s*(\d+)/i);
     const lessonIndex = lessonMatch ? Number(lessonMatch[1]) : null;
-    const quality = Number.isFinite(Number(parsed.quality)) ? Math.max(0, Math.min(1, Number(parsed.quality))) : undefined;
     return {
-      action,
-      confidence: Math.max(0, Math.min(Number(parsed.confidence) || 0, 0.85)),
+      action: action as AiVerdict["action"],
+      confidence,
       reason,
       available: true,
       lesson_index: lessonIndex && lessonIndex >= 1 && lessonIndex <= lessons.length ? lessonIndex : null,

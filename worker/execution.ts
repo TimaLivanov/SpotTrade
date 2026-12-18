@@ -19,6 +19,7 @@ export async function resolveEntryTrade(
   accountId: number,
   symbol: string,
   positionId?: number,
+  botId?: number | null,
 ): Promise<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string } | null> {
   if (positionId) {
     const linked = await env.DB.prepare(
@@ -30,15 +31,26 @@ export async function resolveEntryTrade(
       .first<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string }>();
     if (linked) return { ...linked, fee: Number(linked.fee || 0) };
   }
-  const fallback = await env.DB.prepare(
+  // Fallback is only used for legacy rows without entry_trade_id. Keep it
+  // scoped to the same owner: two bots trading the same symbol on one account
+  // must never claim each other's entries.
+  const ownerClause = botId === undefined
+    ? ""
+    : botId === null
+      ? "AND b.bot_id IS NULL"
+      : "AND b.bot_id = ?";
+  const fallbackStmt = env.DB.prepare(
     `SELECT b.id, b.fee, b.price, b.amount, b.cost, b.created_at
      FROM trades b
      WHERE b.side = 'buy' AND b.exchange_account_id = ? AND b.symbol = ?
+       ${ownerClause}
        AND NOT EXISTS (SELECT 1 FROM trades s WHERE s.entry_trade_id = b.id)
      ORDER BY b.created_at DESC, b.id DESC
      LIMIT 1`,
-  )
-    .bind(accountId, symbol)
+  );
+  const fallback = await (botId === undefined || botId === null
+    ? fallbackStmt.bind(accountId, symbol)
+    : fallbackStmt.bind(accountId, symbol, botId))
     .first<{ id: number; fee: number; price: number; amount: number; cost: number; created_at: string }>();
   return fallback ? { ...fallback, fee: Number(fallback.fee || 0) } : null;
 }
@@ -62,20 +74,20 @@ export async function executeBuy(
 
   // A position is never opened without protection. The signal already carries
   // ATR-based levels; if they are missing or invalid we derive them from the
-  // strategy's percentages right here. AdaptiveTrend positions have no fixed
-  // target by design: the trailing stop is their protection, so only the stop
-  // is required.
+  // strategy's percentages right here. AdaptiveTrend now carries a fixed
+  // backstop target as well (the partial exit at +1×ATR is not a target for
+  // the runner that is left).
   const adaptive = config.kind === "adaptive";
   const stopLoss = Number(signal.stop_loss);
   const takeProfit = Number(signal.take_profit);
   const stopOk = stopLoss > 0 && stopLoss < price;
   const targetOk = takeProfit > price;
-  if (!stopOk || (!adaptive && !targetOk)) {
+  if (!stopOk || !targetOk) {
     const levels = await protectiveLevels([], config, price, {}, env);
     signal = {
       ...signal,
       stop_loss: stopOk ? signal.stop_loss : levels.stop_loss,
-      take_profit: adaptive ? null : targetOk ? signal.take_profit : levels.take_profit,
+      take_profit: targetOk ? signal.take_profit : levels.take_profit,
     };
   }
 
@@ -114,10 +126,12 @@ export async function executeBuy(
   const trailing = adaptive && Number(signal.trailing_stop) > 0 ? Number(signal.trailing_stop) : null;
   const sizeFactor = adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1;
 
+  // Positions are owned by one bot. Another bot on the same exchange account
+  // trading the same coin gets its own row — never merge into a foreign position.
   const existing = await env.DB.prepare(
-    "SELECT id, amount, avg_price, entry_trade_id, stop_loss, take_profit, trailing_stop FROM positions WHERE exchange_account_id = ? AND symbol = ?",
+    "SELECT id, amount, avg_price, entry_trade_id, stop_loss, take_profit, trailing_stop FROM positions WHERE bot_id = ? AND exchange_account_id = ? AND symbol = ?",
   )
-    .bind(account.id, symbol)
+    .bind(bot.id, account.id, symbol)
     .first<{ id: number; amount: number; avg_price: number; entry_trade_id: number | null; stop_loss: number | null; take_profit: number | null; trailing_stop: number | null }>();
 
   if (existing && existing.amount > 0) {
@@ -129,8 +143,17 @@ export async function executeBuy(
     const prevStop = Number(existing.stop_loss);
     const prevTarget = Number(existing.take_profit);
     const prevTrail = Number(existing.trailing_stop);
+    const signalTarget = Number(signal.take_profit);
     const nextStop = prevStop > 0 ? Math.max(prevStop, Number(signal.stop_loss)) : signal.stop_loss;
-    const nextTarget = adaptive ? null : prevTarget > 0 ? Math.min(prevTarget, Number(signal.take_profit)) : signal.take_profit;
+    // The tighter target survives, but a missing one never erases the one the
+    // position already has (adaptive re-entries used to write NULL here).
+    const nextTarget = prevTarget > 0 && signalTarget > 0
+      ? Math.min(prevTarget, signalTarget)
+      : prevTarget > 0
+        ? prevTarget
+        : signalTarget > 0
+          ? signalTarget
+          : null;
     const nextTrail = trailing !== null ? (prevTrail > 0 ? Math.max(prevTrail, trailing) : trailing) : existing.trailing_stop;
     await env.DB.prepare(
       "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -138,14 +161,19 @@ export async function executeBuy(
       .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, existing.id)
       .run();
   } else if (existing) {
+    // Reopening a CLOSED row: partial-exit state belongs to the previous trade.
+    // Leaving partial_exit_done=1 made the engine treat the fresh entry as
+    // "already 80% sold" and put the stop at the entry price, so the position
+    // was closed seconds later at 0 PnL. highest_price is stale for the same
+    // reason and would distort the trailing-from-peak level.
     await env.DB.prepare(
-      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_trade_id = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(amount, price, signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId, existing.id)
+      .bind(bot.id, amount, price, signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId, existing.id)
       .run();
   } else {
     await env.DB.prepare(
-      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, entry_trade_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open')",
+      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, entry_trade_id, partial_exit_done, highest_price, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, 'open')",
     )
       .bind(bot.id, account.id, symbol, amount, price, signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId)
       .run();
@@ -196,7 +224,8 @@ export async function executeSell(
     orderId = order.id;
   }
 
-  const entry = await resolveEntryTrade(env, account.id, symbol, position.id);
+  const entryBotId = botIdOverride === undefined ? bot.id : botIdOverride;
+  const entry = await resolveEntryTrade(env, account.id, symbol, position.id, entryBotId);
   const entryFee = entry?.fee ?? 0;
   const grossPnl = (price - position.avg_price) * amount;
   const pnl = grossPnl - fee;

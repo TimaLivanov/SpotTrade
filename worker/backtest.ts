@@ -1,9 +1,9 @@
 import { evaluateEntry } from "./strategy";
-import { barsSince, decideExit, protectiveLevels, type ExitDecision } from "./exits";
+import { barsSince, manageClassic, protectiveLevels, type ExitDecision } from "./exits";
 import { completedH4, evaluateAdaptiveEntry, manageAdaptive } from "./strategy";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME } from "./timeframes";
 import { mergeConfig, type StrategyConfig } from "./types";
-import type { Candle } from "./types";
+import type { Candle, Env } from "./types";
 
 /**
  * Backtest: replay the live engine's technical side over history.
@@ -92,6 +92,8 @@ export interface BacktestOptions {
    * and the BTC regime from it; without it those two filters are simply off.
    */
   btcCandles?: Candle[];
+  /** Worker env: the optional technical-target calculation needs it. */
+  env?: Env;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -150,12 +152,12 @@ class TrendAggregator {
  * Run one symbol. `candles` are 1h bars, oldest first. The function never
  * looks ahead: at bar i it only sees candles[0..i].
  */
-export function backtestSymbol(
+export async function backtestSymbol(
   symbol: string,
   candles: Candle[],
   rawConfig: Partial<StrategyConfig> | StrategyConfig,
   options: BacktestOptions = {},
-): BacktestReport {
+): Promise<BacktestReport> {
   const config = mergeConfig(rawConfig);
   const adaptive = config.kind === "adaptive";
   const startBalance = options.startBalance ?? 1000;
@@ -235,16 +237,21 @@ export function backtestSymbol(
     entryIndex: number;
     entry_ts: number;
     entry_price: number;
+    /** Levels at entry, kept for the report even after the stop trails. */
+    initial_stop_loss: number;
+    initial_take_profit: number | null;
     stop_loss: number;
     take_profit: number | null;
     trailing_stop: number | null;
+    /** Remaining amount and cost basis (shrink after a partial exit). */
     amount: number;
     cost: number;
-    /** Cost of the whole position at entry (does not shrink on a partial exit). */
+    /** Initial amount and cost of the whole position at entry. */
+    initial_amount: number;
     invested: number;
     /** Highest close since entry — the peak for trailing after a partial exit. */
     highest: number;
-    /** True once the 50% partial exit fired (mirrors positions.partial_exit_done). */
+    /** True once the partial exit fired (mirrors positions.partial_exit_done). */
     partial_done: boolean;
     /** Realized gross P&L and fees of the partial exit; added to the final trade. */
     partial_gross: number;
@@ -275,35 +282,86 @@ export function backtestSymbol(
     const higher = use4h ? higherTrend(trend4h.push(bar)) : null;
 
     // 1. Manage the open position on this bar, exactly like the engine does:
-    //    only bars since the last check, stop on the low, target on the high.
+    //    only bars since the last check, close-confirmed stop, target on high.
     if (open) {
-      const since = candles[i - 1].ts;
-      const sinceWindow = barsSince(window, since);
+      // Replay one closed bar per step. `barsSince(window, bar.ts)` is just
+      // this bar; using the previous ts also re-scanned the bar we already
+      // managed (and an entry bar's pre-entry high) with updated levels.
+      const sinceWindow = barsSince(window, bar.ts);
       let exit: ExitDecision | null = null;
+      let partial: { ratio: number; newStop: number; newTrailing: number } | null = null;
       if (adaptive) {
         // AdaptiveTrend: exit on the 1h close, ratchet on the completed 4h bar.
         const step = manageAdaptive(completedH4(window), sinceWindow, config, {
           avg_price: open.entry_price,
           stop_loss: open.stop_loss,
+          take_profit: open.take_profit,
           trailing_stop: open.trailing_stop,
+          partial_exit_done: open.partial_done ? 1 : 0,
+          highest_price: open.highest,
+          opened_at: open.entry_ts,
         });
-        if (step.changed) open.trailing_stop = step.trailing_stop;
-        exit = step.exit;
+        if (step.changed && step.trailing_stop !== null) open.trailing_stop = step.trailing_stop;
+        if (step.partial) {
+          partial = step.partial;
+          exit = step.exit;
+        } else {
+          exit = step.exit;
+        }
+        open.highest = Math.max(open.highest, bar.close);
       } else {
-        exit = decideExit(sinceWindow, config, {
+        const step = manageClassic(window, sinceWindow, config, {
           amount: open.amount,
           avg_price: open.entry_price,
           stop_loss: open.stop_loss,
           take_profit: open.take_profit,
+          trailing_stop: open.trailing_stop,
+          partial_exit_done: open.partial_done ? 1 : 0,
+          highest_price: open.highest,
+          opened_at: open.entry_ts,
         });
+        if (step.partial) {
+          partial = step.partial;
+          exit = step.exit;
+          if (step.partial.highest > open.highest) open.highest = step.partial.highest;
+        } else {
+          if (step.changed && step.stop_loss !== null) {
+            open.stop_loss = step.stop_loss;
+            if (step.trailing_stop !== null) open.trailing_stop = step.trailing_stop;
+          }
+          if (step.highest_price !== null) open.highest = step.highest_price;
+          exit = step.exit;
+        }
       }
-      if (exit.exit) {
+      if (partial && exit) {
+        // Partial exit at the first target: bank this slice and move the
+        // runner to breakeven/trailing exactly like the live engine.
+        const soldAmount = open.amount * partial.ratio;
+        const soldCost = open.cost * partial.ratio;
+        const proceeds = soldAmount * exit.price;
+        const fees = soldCost * (feePct / 100) + proceeds * (feePct / 100);
+        const gross = proceeds - soldCost;
+        const net = gross - fees;
+        open.partial_gross += gross;
+        open.partial_fees += fees;
+        open.partial_net += net;
+        open.partial_reason = exit.reason;
+        open.partial_done = true;
+        open.amount -= soldAmount;
+        open.cost -= soldCost;
+        open.stop_loss = partial.newStop;
+        open.trailing_stop = partial.newTrailing;
+        equity += net;
+      } else if (exit?.exit) {
         const proceeds = open.amount * exit.price;
         const feeOut = proceeds * (feePct / 100);
         const feeIn = open.cost * (feePct / 100);
         const pnl = proceeds - open.cost;
         const fees = feeIn + feeOut;
         const net = pnl - fees;
+        const totalPnl = open.partial_gross + pnl;
+        const totalNet = open.partial_net + net;
+        const totalFees = open.partial_fees + fees;
         equity += net;
         openCount -= 1;
         trades.push({
@@ -312,19 +370,19 @@ export function backtestSymbol(
           exit_ts: bar.ts,
           entry_price: open.entry_price,
           exit_price: exit.price,
-          stop_loss: open.stop_loss,
-          take_profit: open.take_profit ?? 0,
+          stop_loss: open.initial_stop_loss,
+          take_profit: open.initial_take_profit ?? 0,
           trailing_stop: open.trailing_stop ?? 0,
-          amount: open.amount,
-          cost: round(open.cost, 2),
-          pnl: round(pnl, 4),
-          net_pnl: round(net, 4),
-          pnl_pct: round((net / open.cost) * 100, 2),
-          fees: round(fees, 4),
+          amount: open.initial_amount,
+          cost: round(open.invested, 2),
+          pnl: round(totalPnl, 4),
+          net_pnl: round(totalNet, 4),
+          pnl_pct: round((totalNet / open.invested) * 100, 2),
+          fees: round(totalFees, 4),
           bars: i - open.entryIndex,
           entry_reason: open.entry_reason,
-          exit_reason: exit.reason,
-          exit_kind: exit.kind,
+          exit_reason: open.partial_reason ? `${open.partial_reason}; остаток: ${exit.reason}` : exit.reason,
+          exit_kind: exit.kind === "none" ? "indicator" : exit.kind,
           confidence: open.confidence,
         });
         open = null;
@@ -348,7 +406,7 @@ export function backtestSymbol(
         });
         signal = evaluation.signal;
       } else {
-        signal = evaluateEntry(symbol, window, config, higher).signal;
+        signal = (await evaluateEntry(symbol, window, config, higher, options.env)).signal;
       }
       if (signal) {
         setups += 1;
@@ -356,10 +414,11 @@ export function backtestSymbol(
           lastSignalBar = i;
           const entry = bar.close;
           // AdaptiveTrend carries its own stop (hard stop or the trailing
-          // level) and has no target; classic strategies derive both from ATR.
+          // level) and, since the fixed-target change, its own target; classic
+          // strategies derive both from ATR.
           const levels = adaptive
-            ? { stop_loss: Number(signal.stop_loss), take_profit: 0 }
-            : protectiveLevels(window, config, entry, {}, undefined);
+            ? { stop_loss: Number(signal.stop_loss), take_profit: Number(signal.take_profit) }
+            : await protectiveLevels(window, config, entry, {}, options.env, symbol);
           const cost = positionSize(equity, entry, levels.stop_loss, config) * (adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1);
           if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
             openCount += 1;
@@ -367,11 +426,21 @@ export function backtestSymbol(
               entryIndex: i,
               entry_ts: bar.ts,
               entry_price: entry,
+              initial_stop_loss: levels.stop_loss,
+              initial_take_profit: levels.take_profit,
               stop_loss: levels.stop_loss,
-              take_profit: adaptive ? null : levels.take_profit,
+              take_profit: levels.take_profit,
               trailing_stop: adaptive ? Number(signal.trailing_stop ?? levels.stop_loss) : null,
               amount: cost / entry,
               cost,
+              initial_amount: cost / entry,
+              invested: cost,
+              highest: entry,
+              partial_done: false,
+              partial_gross: 0,
+              partial_net: 0,
+              partial_fees: 0,
+              partial_reason: null,
               entry_reason: signal.reason,
               confidence: signal.confidence,
             };
@@ -384,7 +453,7 @@ export function backtestSymbol(
         // count is scaled — an estimate with a few percent error, in exchange
         // for staying inside the worker's CPU budget on long runs.
         if ((i + sampleOffset) % 4 === 0) {
-          const bare = evaluateEntry(symbol, window, config, null);
+          const bare = await evaluateEntry(symbol, window, config, null, options.env);
           if (bare.signal) blockedBy4h += 4;
         }
       }
@@ -405,6 +474,9 @@ export function backtestSymbol(
     const fees = open.cost * (feePct / 100) + proceeds * (feePct / 100);
     const pnl = proceeds - open.cost;
     const net = pnl - fees;
+    const totalPnl = open.partial_gross + pnl;
+    const totalNet = open.partial_net + net;
+    const totalFees = open.partial_fees + fees;
     equity += net;
     trades.push({
       symbol,
@@ -412,17 +484,20 @@ export function backtestSymbol(
       exit_ts: lastBar.ts,
       entry_price: open.entry_price,
       exit_price: lastBar.close,
-      stop_loss: open.stop_loss,
-      take_profit: open.take_profit ?? 0,
-      amount: open.amount,
-      cost: round(open.cost, 2),
-      pnl: round(pnl, 4),
-      net_pnl: round(net, 4),
-      pnl_pct: round((net / open.cost) * 100, 2),
-      fees: round(fees, 4),
+      stop_loss: open.initial_stop_loss,
+      take_profit: open.initial_take_profit ?? 0,
+      trailing_stop: open.trailing_stop ?? 0,
+      amount: open.initial_amount,
+      cost: round(open.invested, 2),
+      pnl: round(totalPnl, 4),
+      net_pnl: round(totalNet, 4),
+      pnl_pct: round((totalNet / open.invested) * 100, 2),
+      fees: round(totalFees, 4),
       bars: candles.length - 1 - open.entryIndex,
       entry_reason: open.entry_reason,
-      exit_reason: "Конец периода (позиция закрыта по последней цене)",
+      exit_reason: open.partial_reason
+        ? `${open.partial_reason}; остаток: Конец периода (позиция закрыта по последней цене)`
+        : "Конец периода (позиция закрыта по последней цене)",
       exit_kind: "end",
       confidence: open.confidence,
     });

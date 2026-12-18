@@ -5,6 +5,12 @@ import { evaluateEntry } from "./strategy";
 import { aggregateCandles, ENTRY_TIMEFRAME, higherTrend, TREND_TIMEFRAME } from "./timeframes";
 import type { Env, ExchangeAccount } from "./types";
 import { mergeConfig } from "./types";
+import {
+  applyImprovementSwitch,
+  rejectImprovement,
+  rollbackSwitch,
+  type ImprovementView,
+} from "./improvements";
 
 export async function tgSend(
   env: Env,
@@ -59,10 +65,58 @@ export async function tgSendStrict(
   throw new Error(`Telegram ${detail}`);
 }
 
-export async function sendToAdmin(env: Env, text: string): Promise<void> {
+export async function sendToAdmin(env: Env, text: string, markup?: object): Promise<void> {
   const chatId = await getSetting(env.DB, "admin_chat_id", "");
   if (!chatId) throw new Error("Чат не привязан: отправьте боту команду /start в Telegram");
-  await tgSendStrict(env, chatId, text);
+  await tgSendStrict(env, chatId, text, markup);
+}
+
+/** Telegram card for an automatic improvement with switch/reject buttons. */
+export async function sendImprovementProposal(env: Env, improvement: ImprovementView): Promise<boolean> {
+  const changesText = improvement.changes.length
+    ? improvement.changes
+        .slice(0, 5)
+        .map(
+          (change) =>
+            `• ${escapeHtml(change.label)}: ${escapeHtml(String(change.from))} → <b>${escapeHtml(String(change.to))}</b>` +
+            (change.reason ? ` — ${escapeHtml(change.reason).slice(0, 180)}` : ""),
+        )
+        .join("\n")
+    : "—";
+  const positionNote =
+    improvement.open_positions > 0
+      ? `⚠️ Сейчас открыто позиций: ${improvement.open_positions}. Переключение станет доступно после их закрытия — текущая стратегия продолжит ими управлять.`
+      : "Открытых позиций нет. Переключение произойдёт только после вашего подтверждения.";
+  const text =
+    `🧠 <b>Автоулучшение стратегии</b>\n` +
+    `Бот: <b>${escapeHtml(improvement.bot_name || `#${improvement.bot_id}`)}</b>\n` +
+    `Стратегия: ${escapeHtml(improvement.source_strategy_name || `#${improvement.source_strategy_id}`)} → ` +
+    `<b>${escapeHtml(improvement.clone_strategy_name || "улучшенная копия")}</b>\n` +
+    `Закрыто с прошлого разбора: ${improvement.closed_since}, убыточных: ${improvement.losses_since}\n\n` +
+    (improvement.summary ? `${escapeHtml(improvement.summary)}\n\n` : "") +
+    `<b>Изменения параметров:</b>\n${changesText}\n\n` +
+    `${positionNote}\n` +
+    `Оригинальная стратегия не изменена.`;
+  const keyboard = {
+    inline_keyboard: [
+      [
+        { text: "✅ Переключить бота", callback_data: `impr:switch:${improvement.id}` },
+        { text: "❌ Отклонить", callback_data: `impr:reject:${improvement.id}` },
+      ],
+    ],
+  };
+  try {
+    await sendToAdmin(env, text, keyboard);
+    return true;
+  } catch (error) {
+    await logEvent(
+      env,
+      "warning",
+      `Telegram: не удалось отправить предложение автоулучшения #${improvement.id} (${error instanceof Error ? error.message : error})`,
+      improvement.bot_id,
+    );
+    return false;
+  }
 }
 
 async function answerCallback(env: Env, id: string, text: string): Promise<void> {
@@ -108,8 +162,69 @@ export async function handleUpdate(env: Env, update: any): Promise<void> {
   if (update.callback_query) {
     const cb = update.callback_query;
     const chatId = String(cb.message?.chat?.id ?? "");
+    const data = String(cb.data || "");
+    if (data.startsWith("impr:")) {
+      await handleImprovementCallback(env, chatId, data, cb.id);
+      return;
+    }
     await answerCallback(env, cb.id, "Готово");
-    await handleCallback(env, chatId, String(cb.data || ""));
+    await handleCallback(env, chatId, data);
+  }
+}
+
+async function handleImprovementCallback(
+  env: Env,
+  chatId: string,
+  data: string,
+  callbackId: string,
+): Promise<void> {
+  const match = data.match(/^impr:(switch|reject|rollback):(\d+)$/);
+  if (!match) {
+    await answerCallback(env, callbackId, "Неизвестная команда");
+    return;
+  }
+  const action = match[1];
+  const id = Number(match[2]);
+  try {
+    if (action === "switch") {
+      const { switch: switched } = await applyImprovementSwitch(env, id);
+      await answerCallback(env, callbackId, "Бот переключён");
+      await tgSend(
+        env,
+        chatId,
+        `✅ Бот «${escapeHtml(switched.bot_name || String(switched.bot_id))}» переключён на улучшенную стратегию ` +
+          `«${escapeHtml(switched.to_strategy_name || `#${switched.to_strategy_id}`)}». Прежняя стратегия сохранена.\n\n` +
+          `Если понадобится — вернуть можно одной кнопкой ниже.`,
+        {
+          inline_keyboard: [
+            [{ text: "↩️ Вернуть прежнюю стратегию", callback_data: `impr:rollback:${switched.id}` }],
+          ],
+        },
+      );
+      return;
+    }
+    if (action === "reject") {
+      const rejected = await rejectImprovement(env, id);
+      await answerCallback(env, callbackId, "Отклонено");
+      await tgSend(
+        env,
+        chatId,
+        `❌ Предложение автоулучшения для бота «${escapeHtml(rejected.bot_name || String(rejected.bot_id))}» отклонено.`,
+      );
+      return;
+    }
+    const { switch: rolledBack } = await rollbackSwitch(env, id);
+    await answerCallback(env, callbackId, "Стратегия возвращена");
+    await tgSend(
+      env,
+      chatId,
+      `↩️ Бот «${escapeHtml(rolledBack.bot_name || String(rolledBack.bot_id))}» возвращён на прежнюю стратегию ` +
+        `«${escapeHtml(rolledBack.to_strategy_name || `#${rolledBack.to_strategy_id}`)}».`,
+    );
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    await answerCallback(env, callbackId, "Не получилось");
+    await tgSend(env, chatId, `⚠️ ${escapeHtml(message)}`);
   }
 }
 
@@ -338,7 +453,7 @@ async function signalText(env: Env, raw: string): Promise<string> {
     const candles = await fetchCandles(env, "bybit", symbol, ENTRY_TIMEFRAME, 300);
     const config = mergeConfig({});
     const trend = candles.length >= 120 ? higherTrend(aggregateCandles(candles, TREND_TIMEFRAME)) : null;
-    const evaluation = evaluateEntry(symbol, candles, config, trend);
+    const evaluation = await evaluateEntry(symbol, candles, config, trend, env);
     analysis =
       "\n\n📐 Техническая картина:\n" +
       evaluation.reasons.map((r) => `• ${escapeHtml(r)}`).join("\n") +
