@@ -5,6 +5,7 @@ import { BrainCircuit, Send, Sparkles, Trash2, User } from "lucide-react";
 import { api, errorMessage } from "@/lib/api";
 import type { Bot, ClosedTrade } from "@/lib/types";
 import { BotReviewPanel } from "@/components/BotReviewPanel";
+import { SignalTools } from "@/components/SignalTools";
 import { cn, formatDate, formatPrice } from "@/lib/utils";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -175,6 +176,8 @@ export default function AiPage() {
       {error ? <Notice tone="danger">{error}</Notice> : null}
 
       <BotReviewPanel bots={bots} />
+
+      <SignalTools />
 
       <Card className="overflow-hidden">
         <CardHeader

@@ -6,6 +6,7 @@ import {
   Bot,
   CheckCircle2,
   FlaskConical,
+  HelpCircle,
   RefreshCw,
   Send,
   Server,
@@ -15,6 +16,7 @@ import {
   Zap,
 } from "lucide-react";
 import { api, errorMessage, getApiBaseUrl } from "@/lib/api";
+import { HelpSections } from "@/components/HelpSections";
 import type { NotifyKind, NotifyKindState, Overview, TelegramStatus, TradingMode, TradingModeState } from "@/lib/types";
 import { cn, formatDate } from "@/lib/utils";
 import { Badge } from "@/components/ui/Badge";
@@ -495,6 +497,17 @@ export default function SettingsPage() {
         Ключи бирж хранятся в зашифрованном виде. Не давай API-ключам право вывода средств — для
         спотовой торговли достаточно прав Spot Trading и Read.
       </Notice>
+
+      <Card>
+        <CardHeader
+          title="Справка"
+          description="Как работает терминал: разделы, демо-режим, боты, безопасность"
+          icon={<HelpCircle size={16} />}
+        />
+        <div className="px-5 pb-5">
+          <HelpSections />
+        </div>
+      </Card>
     </div>
   );
 }

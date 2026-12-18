@@ -14,6 +14,7 @@ const titles: Record<string, string> = {
   "/exchanges": "Биржевые аккаунты",
   "/portfolio": "Портфель",
   "/ai": "ИИ-аналитик",
+  "/charts": "Графики",
   "/signals": "Разбор сигналов",
   "/settings": "Настройки",
   "/help": "Как работает приложение",

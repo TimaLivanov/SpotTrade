@@ -6,11 +6,9 @@ import {
   Activity,
   Bot,
   BrainCircuit,
-  HelpCircle,
   History,
   Layers,
   PlugZap,
-  Radio,
   Settings,
   TrendingUp,
   Wallet,
@@ -33,9 +31,7 @@ const tabs: Tab[] = [
   { href: "/charts", label: "Графики", icon: TrendingUp },
   { href: "/ai", label: "ИИ", icon: BrainCircuit },
   { href: "/exchanges", label: "Биржи", icon: PlugZap },
-  { href: "/signals", label: "Сигналы", icon: Radio },
   { href: "/settings", label: "Настройки", icon: Settings },
-  { href: "/help", label: "Помощь", icon: HelpCircle },
 ];
 
 export function BottomNav() {

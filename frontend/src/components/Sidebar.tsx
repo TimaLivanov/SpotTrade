@@ -11,7 +11,6 @@ import {
   Layers,
   LifeBuoy,
   PlugZap,
-  Radio,
   Settings,
   Wallet,
   type LucideIcon,
@@ -30,10 +29,9 @@ const navigation: NavItem[] = [
   { href: "/bots", label: "Боты", icon: Bot },
   { href: "/strategies", label: "Стратегии", icon: Layers },
   { href: "/backtest", label: "Бэктест", icon: History },
-  { href: "/exchanges", label: "Биржи", icon: PlugZap },
   { href: "/portfolio", label: "Портфель", icon: Wallet },
   { href: "/ai", label: "ИИ-аналитик", icon: BrainCircuit },
-  { href: "/signals", label: "Разбор сигналов", icon: Radio },
+  { href: "/exchanges", label: "Биржи", icon: PlugZap },
   { href: "/settings", label: "Настройки", icon: Settings },
 ];
 

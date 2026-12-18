@@ -501,7 +501,7 @@ export default function DashboardPage() {
           description="Что нашёл движок и как отреагировал ИИ"
           icon={<BrainCircuit size={16} />}
           action={
-            <Link href="/signals" className="text-[11px] text-accent hover:underline">
+            <Link href="/ai" className="text-[11px] text-accent hover:underline">
               Разбор сигналов
             </Link>
           }
