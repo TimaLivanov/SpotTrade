@@ -88,6 +88,18 @@ const CORS = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization",
 };
 
+/** Deep-merge b over a; arrays and scalars are replaced, objects are merged. */
+function deepMergeConfig(a: unknown, b: unknown): Record<string, unknown> {
+  if (a === null || b === null || Array.isArray(a) || Array.isArray(b) || typeof a !== "object" || typeof b !== "object") {
+    return (b ?? a) as Record<string, unknown>;
+  }
+  const out: Record<string, unknown> = { ...(a as Record<string, unknown>) };
+  for (const key of Object.keys(b as Record<string, unknown>)) {
+    out[key] = deepMergeConfig((a as any)?.[key], (b as any)[key]);
+  }
+  return out;
+}
+
 function error(message: string, status = 400): Response {
   return new Response(JSON.stringify({ success: false, error: message }), {
     status,
@@ -1615,11 +1627,14 @@ export default {
         const balance = body.balance || 1000;
         const reports: BacktestReport[] = [];
         let rawConfig: any = body.config_override || {};
-        if (body.strategy_id && !body.config_override) {
+        if (body.strategy_id) {
           const strategy = await env.DB.prepare("SELECT params FROM strategies WHERE id = ?")
             .bind(body.strategy_id)
             .first<{ params: string }>();
-          rawConfig = strategy?.params ? strategy.params : {};
+          const base = strategy?.params ? JSON.parse(strategy.params) : {};
+          // Both given: the strategy is the base, the override deep-patches it
+          // (mergeConfig inside backtestSymbol normalizes the result).
+          rawConfig = body.config_override ? deepMergeConfig(base, body.config_override) : base;
         }
         for (const symbol of symbols) {
           let candles: Awaited<ReturnType<typeof fetchCandleHistory>>;

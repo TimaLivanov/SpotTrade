@@ -14,7 +14,8 @@ import {
 import { executeBuy, executeSell } from "./execution";
 import { evaluateRisk } from "./risk";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
-import { barsSince, manageClassic, type ExitDecision } from "./exits";
+import { barsSince, manageClassic, roundPrice, type ExitDecision } from "./exits";
+import { breakoutExitConfig, breakoutStep, breakoutSupportLevel, chaseStretch, entryBreakout, isChasingEntry } from "./level_exit";
 import { approvedMessage, notify, tradeErrorMessage } from "./notify";
 import type { BotRow, Candle, Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 import { mergeConfig } from "./types";
@@ -75,6 +76,9 @@ interface OpenPositionRow {
   opened_at: string | null;
   bot_id: number | null;
   exchange_account_id: number;
+  break_level?: number | null;
+  break_below?: number | null;
+  break_alerted?: number | null;
 }
 
 function marketKey(exchange: string, symbol: string, timeframe: string): string {
@@ -105,6 +109,94 @@ interface ManagedPosition {
   updated_at: string | null;
   opened_at: string | null;
   bot_id: number | null;
+  break_level?: number | null;
+  break_below?: number | null;
+  break_alerted?: number | null;
+}
+
+/**
+ * Breakout-exit step for one open position (level_exit.ts). Two modes:
+ *
+ *  - exit mode (config.exit.breakoutExit.enabled): updates the below-level
+ *    counter, sends the informational alerts and SELLS when the break is
+ *    confirmed. Returns true when the position was closed here.
+ *  - alert-only mode (default): no selling at all — just the same
+ *    watch / false-breakout alerts against the rolling 10-day low, so the
+ *    user sees a support break on an open position without changing trades.
+ *    The backtest showed that widening the stop loses money, so alerts are
+ *    the default and the exit mode stays opt-in per strategy.
+ *
+ * Returns true only when the position was sold (exit mode, confirmed break).
+ */
+async function manageBreakout(
+  env: Env,
+  bot: BotRef,
+  account: ExchangeAccount,
+  position: ManagedPosition,
+  config: StrategyConfig,
+  candles: Candle[],
+  window: Candle[],
+  dryRun: boolean,
+): Promise<boolean> {
+  const bk = breakoutExitConfig(config);
+  const symbol = toCanonicalSymbol(position.symbol);
+  let level = Number(position.break_level ?? 0);
+  let bars = window;
+  if (!bk) {
+    // Alert-only: rolling 10-day low over the closed bars we already have.
+    level = breakoutSupportLevel(candles, Number.MAX_SAFE_INTEGER, 240);
+    bars = candles.slice(-2);
+    if (!(level > 0)) return false;
+  } else if (!(level > 0)) {
+    return false;
+  }
+  const prevBelow = Number(position.break_below ?? 0);
+  const step = breakoutStep(bars, bk ? prevBelow : (bars[bars.length - 1]?.close ?? 0) < level ? 1 : 0, level, bk ?? { lookbackBars: 240, confirmBars: 1, resetPct: 0.3, emergencyPct: 0 });
+  if (!bk) step.exit = null; // alert-only mode never sells
+  const alerted = Number(position.break_alerted ?? 0) === 1;
+  const nowAlerted = step.below > 0;
+  if (step.below !== prevBelow || nowAlerted !== alerted) {
+    // Alert-only mode must not touch updated_at: the manage steps use it to
+    // decide which bars are new, and the rolling alert re-checks every cycle.
+    await env.DB.prepare(
+      bk
+        ? "UPDATE positions SET break_below = ?, break_alerted = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
+        : "UPDATE positions SET break_below = ?, break_alerted = ? WHERE id = ?",
+    )
+      .bind(step.below, nowAlerted ? 1 : 0, position.id)
+      .run();
+  }
+  if (nowAlerted && !alerted) {
+    const msg = `⚠️ ${symbol}: цена пробила поддержку ${roundPrice(level)} — ${bk ? `жду подтверждение (${bk.confirmBars} закр. бара ниже уровня)` : "сильный уровень пробит"}. Страховочный стоп ${position.stop_loss ? roundPrice(Number(position.stop_loss)) : "—"}`;
+    await logEvent(env, "info", msg, position.bot_id);
+    await notify(env, "alerts", msg, position.bot_id);
+  } else if (!nowAlerted && alerted) {
+    const msg = `↩️ ${symbol}: ложный пробой — цена вернулась выше ${roundPrice(level)}, ${bk ? "выход отменён, позиция продолжает работать" : "давление ослабло"}`;
+    await logEvent(env, "info", msg, position.bot_id);
+    await notify(env, "alerts", msg, position.bot_id);
+  }
+  if (!step.exit) return false;
+  try {
+    await executeSell(
+      env,
+      bot,
+      account,
+      { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
+      step.exit.reason,
+      dryRun,
+      step.exit.price,
+      position.bot_id ?? null,
+    );
+    return true;
+  } catch (error) {
+    await logEvent(
+      env,
+      "error",
+      `Не удалось продать ${symbol} по пробою уровня: ${error instanceof Error ? error.message : String(error)}`,
+      position.bot_id,
+    );
+    return false;
+  }
 }
 
 /**
@@ -125,6 +217,12 @@ async function runClassicPosition(
   dryRun: boolean,
 ): Promise<{ traded: boolean; partial: boolean; exit: ExitDecision | null; error?: string }> {
   const symbol = toCanonicalSymbol(position.symbol);
+  // Confirmed support break closes the position before the classic state
+  // machine runs — the % stop is only the widened emergency backstop here.
+  // Without breakoutExit the same call is alert-only (no selling).
+  if (await manageBreakout(env, bot, account, position, config, candles, window, dryRun)) {
+    return { traded: true, partial: false, exit: null };
+  }
   const step = manageClassic(candles, window, config, position);
   const botIdOverride = position.bot_id ?? null;
   if (step.partial) {
@@ -587,7 +685,7 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, break_level, break_below, break_alerted FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol, bot.id)
         .first<ManagedPosition>();
@@ -600,6 +698,10 @@ async function runBot(
           // Exit check on every 1h close, ratchet on every completed 4h bar —
           // the paper's rule. The new level is persisted so the next cycle
           // starts from it (and the chart shows it).
+          if (await manageBreakout(env, bot, account, position, config, candles, window, dryRun)) {
+            result.trades += 1;
+            continue;
+          }
           const step = manageAdaptive(completedH4(candles, true), window, config, position, { lastBarForming: true, levelChangedAt: position.updated_at });
 
           // Persist the highest price seen so far (used for trailing-from-peak).
@@ -700,6 +802,27 @@ async function runBot(
           })
         : await evaluateEntry(symbol, candles, config, trendFor(symbol), env);
       if (!evaluation.signal) continue;
+      // Chase guard ("цена ушла"): the close is far above the local base —
+      // the setup already ran away. Skip before the AI call to save budget;
+      // when the price returns to the base the entry is allowed again.
+      if (isChasingEntry(candles, config.entry.maxChasePct)) {
+        const stretch = chaseStretch(candles);
+        await env.DB.prepare(
+          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status) VALUES (?, ?, ?, 'buy', ?, ?, ?, ?, ?, 'rejected')",
+        )
+          .bind(
+            bot.id,
+            bot.strategy_id,
+            symbol,
+            evaluation.signal.entry,
+            evaluation.signal.stop_loss,
+            evaluation.signal.take_profit,
+            evaluation.signal.confidence,
+            `Пропущен: цена ушла от базы +${stretch.toFixed(1)}% (погоня за движением), жду возврата к уровню`.slice(0, 1000),
+          )
+          .run();
+        continue;
+      }
       const sizeFactor = adaptive ? Number(evaluation.signal.size_factor ?? 1) : 1;
 
       const recent = await env.DB.prepare(
@@ -796,7 +919,7 @@ async function runBot(
           status = "signal_only";
         } else {
           try {
-            const buy = await executeBuy(env, bot, account, config, signal, risk.quoteAmount, dryRun, rowId);
+            const buy = await executeBuy(env, bot, account, config, signal, risk.quoteAmount, dryRun, rowId, entryBreakout(candles, candles[candles.length - 1]?.ts ?? Date.now(), signal.entry, breakoutExitConfig(config)));
             result.trades += 1;
             tradeId = buy.tradeId;
             status = "executed";
@@ -913,7 +1036,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, break_level, break_below, break_alerted
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -1011,8 +1134,12 @@ async function protectOpenPositions(
     const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
     const window = barsSince(candles, Number.isFinite(since) ? since - 60_000 : null);
     if (ownerAdaptive && ownerConfig) {
-      const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
       const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
+      if (await manageBreakout(env, { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` }, account, position, ownerConfig, candles, window, dryRun)) {
+        result.trades += 1;
+        continue;
+      }
+      const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
 
       // Persist the highest price seen so far (used for trailing-from-peak).
       const price = candles[candles.length - 1]?.close ?? position.avg_price;

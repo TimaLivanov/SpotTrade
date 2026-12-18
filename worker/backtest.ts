@@ -1,6 +1,7 @@
 import { evaluateEntry } from "./strategy";
 import { barsSince, manageClassic, protectiveLevels, type ExitDecision } from "./exits";
 import { completedH4, evaluateAdaptiveEntry, manageAdaptive } from "./strategy";
+import { breakoutExitConfig, breakoutStep, entryBreakout, isChasingEntry } from "./level_exit";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME } from "./timeframes";
 import { mergeConfig, type StrategyConfig } from "./types";
 import type { Candle, Env } from "./types";
@@ -75,6 +76,8 @@ export interface BacktestReport {
     blocked_by_4h: number;
     /** Setups the indicators produced before any gate. */
     setups: number;
+    /** Entries skipped by the chase guard ("цена ушла от базы"). */
+    chase_skipped: number;
   };
   equity_curve: Array<{ ts: number; equity: number }>;
 }
@@ -260,11 +263,16 @@ export async function backtestSymbol(
     partial_reason: string | null;
     entry_reason: string;
     confidence: number;
+    /** Breakout mode: frozen support level and the below-level counter. */
+    break_level: number;
+    break_below: number;
   } | null = null;
   let setups = 0;
+  let chaseSkipped = 0;
   let blockedBy4h = 0;
   let lastSignalBar = -1;
   let openCount = 0;
+  const bk = breakoutExitConfig(config);
   // Stagger the sampling phase per symbol so a 5-coin run does not sample the
   // same bar index everywhere (the estimate stays independent across coins).
   const sampleOffset = symbol.length % 4;
@@ -290,6 +298,14 @@ export async function backtestSymbol(
       const sinceWindow = barsSince(window, bar.ts);
       let exit: ExitDecision | null = null;
       let partial: { ratio: number; newStop: number; newTrailing: number } | null = null;
+      // Breakout mode: a confirmed support break closes the position before
+      // the regular manage step runs (same order as the live engine).
+      if (bk && open.break_level > 0) {
+        const bstep = breakoutStep(sinceWindow, open.break_below, open.break_level, bk);
+        open.break_below = bstep.below;
+        if (bstep.exit) exit = bstep.exit;
+      }
+      if (!exit) {
       if (adaptive) {
         // AdaptiveTrend: exit on the 1h close, ratchet on the completed 4h bar.
         const step = manageAdaptive(completedH4(window), sinceWindow, config, {
@@ -332,6 +348,7 @@ export async function backtestSymbol(
           if (step.highest_price !== null) open.highest = step.highest_price;
           exit = step.exit;
         }
+      }
       }
       if (partial && exit) {
         // Partial exit at the first target: bank this slice and move the
@@ -409,6 +426,12 @@ export async function backtestSymbol(
         signal = (await evaluateEntry(symbol, window, config, higher, options.env)).signal;
       }
       if (signal) {
+        // Chase guard: skip entries whose price already left the local base
+        // ("цена ушла") — same rule the engine applies before the AI call.
+        if (isChasingEntry(window, (config.entry as { maxChasePct?: number }).maxChasePct)) {
+          chaseSkipped += 1;
+          continue;
+        }
         setups += 1;
         if (i !== lastSignalBar) {
           lastSignalBar = i;
@@ -422,13 +445,18 @@ export async function backtestSymbol(
           const cost = positionSize(equity, entry, levels.stop_loss, config) * (adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1);
           if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
             openCount += 1;
+            // Breakout mode: the frozen support level + widened emergency stop
+            // replace the tight stop for exits; sizing still uses the original
+            // stop distance so risk per trade stays the same.
+            const brk = entryBreakout(window, bar.ts, entry, bk);
+            const stopForExit = brk ? brk.emergencyStop : levels.stop_loss;
             open = {
               entryIndex: i,
               entry_ts: bar.ts,
               entry_price: entry,
-              initial_stop_loss: levels.stop_loss,
+              initial_stop_loss: stopForExit,
               initial_take_profit: levels.take_profit,
-              stop_loss: levels.stop_loss,
+              stop_loss: stopForExit,
               take_profit: levels.take_profit,
               trailing_stop: adaptive ? Number(signal.trailing_stop ?? levels.stop_loss) : null,
               amount: cost / entry,
@@ -443,6 +471,8 @@ export async function backtestSymbol(
               partial_reason: null,
               entry_reason: signal.reason,
               confidence: signal.confidence,
+              break_level: brk ? brk.level : 0,
+              break_below: 0,
             };
           }
         }
@@ -533,6 +563,7 @@ export async function backtestSymbol(
       profit_factor: grossLoss > 0 ? round(grossWin / grossLoss, 2) : null,
       blocked_by_4h: blockedBy4h,
       setups,
+      chase_skipped: chaseSkipped,
     },
     equity_curve: curve,
   };
@@ -586,6 +617,7 @@ export function summarizeBacktest(reports: BacktestReport[], startBalance: numbe
       profit_factor: grossLoss > 0 ? round(grossWin / grossLoss, 2) : null,
       blocked_by_4h: reports.reduce((s, r) => s + r.stats.blocked_by_4h, 0),
       setups: reports.reduce((s, r) => s + r.stats.setups, 0),
+      chase_skipped: reports.reduce((s, r) => s + (r.stats.chase_skipped ?? 0), 0),
     },
     equity_curve: curve,
   };

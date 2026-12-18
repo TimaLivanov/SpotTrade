@@ -16,7 +16,7 @@ import type { Env } from "./types";
  * separate "approved" and "bought" message would only be a duplicate.
  */
 
-export type NotifyKind = "approved" | "sell" | "manual" | "errors" | "autoselect";
+export type NotifyKind = "approved" | "sell" | "manual" | "errors" | "autoselect" | "alerts";
 
 const SETTING_KEY: Record<NotifyKind, string> = {
   approved: "notify_approved",
@@ -26,7 +26,7 @@ const SETTING_KEY: Record<NotifyKind, string> = {
   autoselect: "notify_autoselect",
 };
 
-export const NOTIFY_KINDS: NotifyKind[] = ["approved", "sell", "manual", "errors", "autoselect"];
+export const NOTIFY_KINDS: NotifyKind[] = ["approved", "sell", "manual", "errors", "autoselect", "alerts"];
 
 export const NOTIFY_LABELS: Record<NotifyKind, { title: string; description: string }> = {
   approved: { title: "Покупка бота", description: "ИИ одобрил сделку и бот открыл позицию: вход, количество, стоп, тейк, уверенность." },
@@ -34,6 +34,7 @@ export const NOTIFY_LABELS: Record<NotifyKind, { title: string; description: str
   manual: { title: "Ручные сделки", description: "Покупки и продажи, сделанные вручную из «Портфеля»." },
   errors: { title: "Ошибки и отказы", description: "Ордер не прошёл, лимит позиций, источники данных недоступны." },
   autoselect: { title: "Автоподбор монет", description: "Ежедневный пересмотр состава бота: какие монеты добавлены, какие убраны и почему." },
+  alerts: { title: "Важные события", description: "Пробои уровней по открытым позициям: ожидание подтверждения, ложный пробой, аварийный выход." },
 };
 
 export async function notifyEnabled(env: Env, kind: NotifyKind): Promise<boolean> {

@@ -40,11 +40,26 @@ export interface StrategyConfig {
      */
     adaptive: AdaptiveConfig;
   };
-  entry: { requireAll: boolean; minScore: number };
+  entry: { requireAll: boolean; minScore: number; /** 0 = off: skip the entry when the close is this % above the local base ("цена ушла"). */ maxChasePct?: number };
   exit: { 
     emaCrossDown: boolean; 
     takeProfitPct: number; 
     stopLossPct: number;
+    /**
+     * Exit by a confirmed support break (level_exit.ts). Off by default:
+     * existing strategies keep the plain percentage/ATR stop.
+     */
+    breakoutExit?: {
+      enabled: boolean;
+      /** Support window before entry, 1h bars (480 = 20 days). */
+      lookbackBars: number;
+      /** Consecutive closed 1h bars below the level that confirm the break. */
+      confirmBars: number;
+      /** Close above level×(1+resetPct/100) cancels the count (false-breakout guard). */
+      resetPct: number;
+      /** Widened emergency % stop from entry while breakout mode is on. */
+      emergencyPct: number;
+    };
     // Двойной выход с адаптивным тейком
     doubleExit: {
       enabled: boolean;                          // Включить двойной выход
@@ -215,11 +230,12 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     atr: { enabled: true, period: 14, slMult: 2.0, tpMult: 4, breakoutThreshold: 2.0, breakout: false },
     adaptive: { ...DEFAULT_ADAPTIVE },
   },
-  entry: { requireAll: true, minScore: 1 },
+  entry: { requireAll: true, minScore: 1, maxChasePct: 0 },
   exit: { 
     emaCrossDown: true, 
     takeProfitPct: 0, 
     stopLossPct: 0,
+    breakoutExit: { enabled: false, lookbackBars: 480, confirmBars: 2, resetPct: 0.3, emergencyPct: 8 },
     doubleExit: {
       enabled: true,                            // Включить двойной выход по умолчанию
       partialExitRatio: 0.6,                   // Частичный выход 60% при достижении тейка
@@ -273,7 +289,8 @@ export function mergeConfig(raw: unknown): StrategyConfig {
     exit: { 
       ...base.exit, 
       ...(src.exit || {}), 
-      doubleExit: { ...base.exit.doubleExit, ...(src.exit?.doubleExit || {}) }
+      doubleExit: { ...base.exit.doubleExit, ...(src.exit?.doubleExit || {}) },
+      breakoutExit: { ...base.exit.breakoutExit, ...(src.exit?.breakoutExit || {}) },
     },
     risk: { ...base.risk, ...(src.risk || {}) },
     ai: { ...base.ai, ...(src.ai || {}), enabled: true },
