@@ -499,10 +499,70 @@ export interface StrategyVersion {
   id: number;
   strategy_id: number;
   name: string | null;
-  source: "create" | "manual" | "ai_suggestion" | "rollback" | "reset" | "clone";
+  source: "create" | "manual" | "ai_suggestion" | "optimizer" | "rollback" | "reset" | "clone";
   note: string | null;
   created_at: string;
   changes: Array<{ path: string; label: string; from: unknown; to: unknown }>;
+}
+
+export type ImprovementStatus =
+  | "running"
+  | "proposed"
+  | "switched"
+  | "reverted"
+  | "rejected"
+  | "superseded"
+  | "no_changes"
+  | "failed";
+
+export interface StrategyImprovement {
+  id: number;
+  bot_id: number;
+  bot_name: string | null;
+  bot_status: string | null;
+  current_strategy_id: number | null;
+  source_strategy_id: number;
+  source_strategy_name: string | null;
+  clone_strategy_id: number | null;
+  clone_strategy_name: string | null;
+  analysis_id: number | null;
+  status: ImprovementStatus | string;
+  summary: string | null;
+  changes: SuggestionChange[];
+  closed_since: number;
+  losses_since: number;
+  note: string | null;
+  open_positions: number;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+export interface StrategySwitch {
+  id: number;
+  bot_id: number;
+  bot_name: string | null;
+  current_strategy_id: number | null;
+  from_strategy_id: number | null;
+  from_strategy_name: string | null;
+  to_strategy_id: number;
+  to_strategy_name: string | null;
+  improvement_id: number | null;
+  source: string;
+  rollback_of: number | null;
+  note: string | null;
+  created_at: string;
+  reverted_at: string | null;
+  open_positions: number;
+  can_rollback: boolean;
+}
+
+export interface TunableParam {
+  path: string;
+  label: string;
+  min: number;
+  max: number;
+  integer?: boolean;
+  boolean?: boolean;
 }
 
 export interface BotStats {
@@ -536,6 +596,8 @@ export interface BotAnalysisState {
   stats: BotStats;
   losing_trades: Array<{ id: number; symbol: string; net: number; closed_at: string }>;
   losing_trades_total: number;
+  closed_trades_total: number;
+  min_closed_trades: number;
   min_losing_trades: number;
   can_analyze: boolean;
   lessons: Lesson[];
@@ -550,6 +612,7 @@ export interface BotAnalysisResult {
   stats: BotStats;
   trades_used: Array<{ id: number; symbol: string; net: number; closed_at: string; candles: number }>;
   cached: boolean;
+  min_closed_trades: number;
   min_losing_trades: number;
   losing_trades_total: number;
 }

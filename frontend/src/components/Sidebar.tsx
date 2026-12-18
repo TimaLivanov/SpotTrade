@@ -8,6 +8,7 @@ import {
   BrainCircuit,
   ChevronRight,
   History,
+  Layers,
   LifeBuoy,
   PlugZap,
   Radio,
@@ -27,6 +28,7 @@ interface NavItem {
 const navigation: NavItem[] = [
   { href: "/", label: "Обзор", icon: Activity },
   { href: "/bots", label: "Боты", icon: Bot },
+  { href: "/strategies", label: "Стратегии", icon: Layers },
   { href: "/backtest", label: "Бэктест", icon: History },
   { href: "/exchanges", label: "Биржи", icon: PlugZap },
   { href: "/portfolio", label: "Портфель", icon: Wallet },

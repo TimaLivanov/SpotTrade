@@ -344,7 +344,9 @@ export function BotReviewPanel({ bots }: { bots: Bot[] }) {
 
   const analysis: BotAnalysis | null = state?.analysis ?? null;
   const verdict = analysis?.verdict ? VERDICT[analysis.verdict] ?? VERDICT.tune : null;
-  const minTrades = state?.min_losing_trades ?? 3;
+  const minClosed = state?.min_closed_trades ?? 10;
+  const minLosers = state?.min_losing_trades ?? 3;
+  const closed = state?.closed_trades_total ?? 0;
   const losers = state?.losing_trades_total ?? 0;
   const canAnalyze = Boolean(state?.can_analyze);
   const lessons = state?.lessons ?? [];
@@ -354,7 +356,7 @@ export function BotReviewPanel({ bots }: { bots: Bot[] }) {
     <Card className="overflow-hidden">
       <CardHeader
         title="Разбор бота"
-        description={`ИИ изучает последние убыточные сделки бота (минимум ${minTrades}), находит повторяющиеся ошибки и превращает их в уроки и предложения по параметрам.`}
+        description={`ИИ изучает последние убыточные сделки бота (нужно минимум ${minClosed} закрытых сделок и ${minLosers} убыточные), находит повторяющиеся ошибки и превращает их в уроки и предложения по параметрам.`}
         icon={<GraduationCap size={16} />}
         action={
           <Button
@@ -409,10 +411,9 @@ export function BotReviewPanel({ bots }: { bots: Bot[] }) {
 
             {!canAnalyze ? (
               <p className="text-xs text-muted">
-                Для разбора нужно минимум {minTrades} убыточные закрытые сделки, сейчас {losers}.{" "}
-                {losers === 0
-                  ? "Как только бот закроет первую сделку в минус, счётчик начнёт расти."
-                  : `Осталось ${minTrades - losers} — иначе ИИ будет делать выводы из случайности.`}
+                {closed < minClosed
+                  ? `Для разбора нужно минимум ${minClosed} закрытых сделок, у бота ${closed}. Осталось ${minClosed - closed}.`
+                  : `Для разбора нужно минимум ${minLosers} убыточные сделки, у бота ${losers}. Осталось ${minLosers - losers}.`}
               </p>
             ) : (
               <p className="text-xs text-muted">

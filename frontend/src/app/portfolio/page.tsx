@@ -107,9 +107,12 @@ export default function PortfolioPage() {
         api.listExchanges(),
         api.overview(),
       ]);
-      setPositions(pos);
+      // Only open positions belong in the «Открытые позиции» block: closed
+      // rows keep amount = 0 and the close route rejects them with 404.
+      const openPositions = pos.filter((p) => p.status === "open" && p.amount > 0);
+      setPositions(openPositions);
       setChartPositionId((current) =>
-        current !== null && pos.some((p) => p.id === current) ? current : pos[0]?.id ?? null,
+        current !== null && openPositions.some((p) => p.id === current) ? current : openPositions[0]?.id ?? null,
       );
       setTrades(tr);
       setSignals(sig);

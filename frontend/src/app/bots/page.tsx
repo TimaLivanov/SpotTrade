@@ -163,6 +163,7 @@ export default function BotsPage() {
   }
 
   function openEdit(bot: Bot) {
+    const storedWindow = Number((bot.config as any)?.strengthWindow);
     setEditing(bot);
     setForm({
       name: bot.name,
@@ -171,7 +172,7 @@ export default function BotsPage() {
       strategyId: bot.strategy_id ? String(bot.strategy_id) : "",
       autoSelect: Boolean(bot.auto_select),
       autoSelectCount: bot.auto_select_count === 10 ? 10 : 20,
-      strengthWindow: Number((bot.config as any)?.strengthWindow) === 7 || Number((bot.config as any)?.strengthWindow) === 30 ? Number((bot.config as any)?.strengthWindow) : 15,
+      strengthWindow: storedWindow === 7 ? 7 : storedWindow === 30 ? 30 : 15,
       symbols: bot.symbols ?? [],
     });
     setFormError("");

@@ -37,6 +37,7 @@ const venues = [
   { value: "bybit", label: "Bybit" },
   { value: "binance", label: "Binance" },
   { value: "okx", label: "OKX" },
+  { value: "mexc", label: "MEXC" },
 ];
 
 type NoticeState = { tone: "success" | "warning" | "danger" | "info"; text: string } | null;

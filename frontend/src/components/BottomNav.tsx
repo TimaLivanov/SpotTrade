@@ -8,6 +8,7 @@ import {
   BrainCircuit,
   HelpCircle,
   History,
+  Layers,
   PlugZap,
   Radio,
   Settings,
@@ -26,6 +27,7 @@ interface Tab {
 const tabs: Tab[] = [
   { href: "/", label: "Обзор", icon: Activity },
   { href: "/bots", label: "Боты", icon: Bot },
+  { href: "/strategies", label: "Стратегии", icon: Layers },
   { href: "/backtest", label: "Бэктест", icon: History },
   { href: "/portfolio", label: "Портфель", icon: Wallet },
   { href: "/charts", label: "Графики", icon: TrendingUp },

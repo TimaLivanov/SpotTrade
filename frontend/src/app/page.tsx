@@ -2,6 +2,7 @@
 
 import { useState, useEffect, type ReactNode } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   Activity,
   ArrowDownRight,
@@ -200,7 +201,9 @@ function pluralTrades(n: number): string {
 }
 
 export default function DashboardPage() {
+  const router = useRouter();
   const [data, setData] = useState<Overview | null>(null);
+  const [prices, setPrices] = useState<Record<string, number>>({});
   const [loading, setLoading] = useState(true);
   const [notice, setNotice] = useState<{ tone: "success" | "danger" | "warning"; text: string } | null>(null);
   const [running, setRunning] = useState(false);
@@ -211,12 +214,18 @@ export default function DashboardPage() {
 
   async function load() {
     try {
-      const [overview, stats] = await Promise.all([
+      const [overview, stats, tickers] = await Promise.all([
         api.overview(),
         api.coinStats({ since_reset: true, limit: 7 }).catch(() => null),
+        api.listTickers("bybit", "USDT").catch(() => null),
       ]);
       setData(overview);
       setCoinStats(stats);
+      if (tickers) {
+        const map: Record<string, number> = {};
+        for (const ticker of tickers) map[ticker.symbol] = ticker.price;
+        setPrices(map);
+      }
     } catch (error) {
       setNotice({ tone: "danger", text: `Не удалось получить данные: ${errorMessage(error)}` });
     } finally {
@@ -252,6 +261,23 @@ export default function DashboardPage() {
     data && data.trades.total
       ? (data.trades.wins / Math.max(1, data.trades.total)) * 100
       : 0;
+
+  // Live unrealised PnL of open positions: current price from tickers vs entry.
+  const openCount = data?.open_positions.length ?? 0;
+  let pricedPositions = 0;
+  let unrealizedPnl = 0;
+  for (const position of data?.open_positions ?? []) {
+    const price = prices[position.symbol];
+    if (!price) continue;
+    pricedPositions += 1;
+    unrealizedPnl += (price - position.avg_price) * position.amount;
+  }
+  const unrealizedValue =
+    openCount === 0
+      ? formatUsd(0)
+      : pricedPositions > 0
+        ? formatUsd(unrealizedPnl)
+        : "—";
 
   return (
     <div className="space-y-6">
@@ -308,12 +334,18 @@ export default function DashboardPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard
-          label="Реализованный PnL"
-          value={data ? formatUsd(data.trades.pnl) : "—"}
-          hint={data ? `${data.trades.total} сделок · нажмите, чтобы открыть` : "загрузка"}
+          label="Нереализованный PnL"
+          value={data ? unrealizedValue : "—"}
+          hint={
+            data
+              ? openCount === 0
+                ? "открытых позиций нет"
+                : `${openCount} откр. позиций · нажмите, чтобы открыть`
+              : "загрузка"
+          }
           icon={CircleDollarSign}
-          tone={data && data.trades.pnl < 0 ? "negative" : "positive"}
-          onClick={() => setTradesOpen(true)}
+          tone={unrealizedPnl < 0 ? "negative" : "positive"}
+          onClick={() => router.push("/portfolio")}
         />
         <KpiCard
           label="Винрейт"

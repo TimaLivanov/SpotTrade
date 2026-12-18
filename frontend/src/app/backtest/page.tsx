@@ -50,6 +50,19 @@ function tsToDateTime(ts: number): string {
 /** Coins per worker call. Three leaves CPU headroom; bigger chunks are split on failure. */
 const CHUNK = 3;
 
+/**
+ * Coins per worker call for this run. AdaptiveTrend replays 4h aggregation and
+ * a BTC benchmark on top of the classic indicator set, and a long period
+ * multiplies the bars: three coins then hit the worker's CPU limit, and the
+ * answer comes back without CORS headers — on a phone that surfaces as
+ * «Не удаётся связаться с API (load failed)». One coin per call for adaptive
+ * and two for long classic runs stays inside the budget.
+ */
+function chunkSizeFor(adaptive: boolean, days: number): number {
+  if (adaptive) return days > 30 ? 1 : 2;
+  return days > 60 ? 2 : CHUNK;
+}
+
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 /** Split coins into `size`-sized groups, as even as possible (10 → 3+3+2+2). */
@@ -234,7 +247,7 @@ export default function BacktestPage() {
   const runReplay = useCallback(
     async (usable: string[], override?: StrategyConfig): Promise<BacktestResult> => {
       const deposit = Number(balance) || 1000;
-      const chunks = balancedChunks(usable, CHUNK);
+      const chunks = balancedChunks(usable, chunkSizeFor(isAdaptive, Number(days)));
       const share = deposit / chunks.length;
       const parts: BacktestResult[] = [];
       let done = 0;
@@ -248,7 +261,7 @@ export default function BacktestPage() {
     },
     // runChunk only closes over the same inputs; it is defined below.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [strategyId, days, balance, use4h],
+    [strategyId, days, balance, use4h, isAdaptive],
   );
 
   /**
@@ -256,7 +269,8 @@ export default function BacktestPage() {
    * CORS headers, which the browser surfaces as a plain network failure, so
    * both cases are treated the same: split the chunk in half and replay each
    * half with its share of the balance (fewer symbols per call = less CPU).
-   * A single coin is retried once, then the error is real.
+   * A single coin cannot be split, so it is retried with backoff (2.5 s, 5 s,
+   * 8 s) before the error is reported as real.
    */
   const runChunk = useCallback(
     async (chunk: string[], share: number, override?: StrategyConfig): Promise<BacktestResult> => {
@@ -285,8 +299,18 @@ export default function BacktestPage() {
           const b = await runChunk(second, (share * (chunk.length - mid)) / chunk.length, override);
           return mergeResults([a, b], share);
         }
-        await sleep(2500);
-        return await call();
+        let last: unknown = cause;
+        for (const wait of [2500, 5000, 8000]) {
+          await sleep(wait);
+          try {
+            return await call();
+          } catch (retryCause) {
+            last = retryCause;
+            const again = retryCause instanceof ApiError && (retryCause.status === undefined || retryCause.status >= 500);
+            if (!again) throw retryCause;
+          }
+        }
+        throw last;
       }
     },
     [strategyId, days, use4h, isAdaptive],

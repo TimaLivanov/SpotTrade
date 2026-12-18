@@ -31,6 +31,9 @@ import type {
   SignalRow,
   Strategy,
   StrategyConfig,
+  StrategyImprovement,
+  StrategySwitch,
+  TunableParam,
   SymbolTop,
   AutoSelectResult,
   TelegramStatus,
@@ -181,6 +184,7 @@ export const api = {
   deleteBot: (id: number) => request<{ ok: boolean }>(`/bots/${id}`, { method: "DELETE" }),
 
   listStrategies: () => request<Strategy[]>("/strategies"),
+  strategyTunables: () => request<TunableParam[]>("/strategies/tunable"),
   createStrategy: (payload: { name: string; description?: string; params: StrategyConfig }) =>
     request<Strategy>("/strategies", { method: "POST", body: JSON.stringify(payload) }),
   updateStrategy: (
@@ -348,6 +352,17 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ name }),
     }),
+
+  listImprovements: () =>
+    request<{ improvements: StrategyImprovement[]; switches: StrategySwitch[] }>("/improvements"),
+  switchImprovement: (id: number) =>
+    request<{ improvement: StrategyImprovement; switch: StrategySwitch }>(`/improvements/${id}/switch`, {
+      method: "POST",
+    }),
+  rejectImprovement: (id: number) =>
+    request<{ improvement: StrategyImprovement }>(`/improvements/${id}/reject`, { method: "POST" }),
+  rollbackSwitch: (id: number) =>
+    request<{ switch: StrategySwitch }>(`/switches/${id}/rollback`, { method: "POST" }),
 
   candles: (symbol: string, timeframe: string, limit = 300, exchange = "bybit") =>
     request<ChartResponse>(
