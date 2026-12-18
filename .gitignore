@@ -17,3 +17,15 @@ dist/
 # Локальные бэкапы фронтенда: больше лимита GitHub (100 МБ).
 spot-trader-frontend-backup-*.tar.gz
 frontend/spot-trader-frontend-backup-*.tar.gz
+create_and_update_bots.js
+final_report.md
+fix_bots_simple.sh
+new_config.json
+review_and_update_bots.js
+update_bots_shell.sh
+update_bots_sqlite.js
+verify_bot_bulkowski.js
+verify_bots.sh
+verify_bots_fixed.sh
+verify_bulkowski_final.sh
+verify_bulkowski_simple.sh
