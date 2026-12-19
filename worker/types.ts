@@ -230,7 +230,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     atr: { enabled: true, period: 14, slMult: 2.0, tpMult: 4, breakoutThreshold: 2.0, breakout: false },
     adaptive: { ...DEFAULT_ADAPTIVE },
   },
-  entry: { requireAll: true, minScore: 1, maxChasePct: 0 },
+  entry: { requireAll: true, minScore: 1, maxChasePct: 5 },
   exit: { 
     emaCrossDown: true, 
     takeProfitPct: 0, 

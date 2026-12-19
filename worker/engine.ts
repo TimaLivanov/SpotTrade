@@ -138,24 +138,32 @@ async function manageBreakout(
   window: Candle[],
   dryRun: boolean,
 ): Promise<boolean> {
-  const bk = breakoutExitConfig(config);
-  const symbol = toCanonicalSymbol(position.symbol);
-  let level = Number(position.break_level ?? 0);
-  let bars = window;
-  if (!bk) {
-    // Alert-only: rolling 10-day low over the closed bars we already have.
-    level = breakoutSupportLevel(candles, Number.MAX_SAFE_INTEGER, 240);
-    bars = candles.slice(-2);
-    if (!(level > 0)) return false;
-  } else if (!(level > 0)) {
+  const symbol = toCanonicalSymbol(position.symbol ?? "");
+  if (!symbol) {
+    await logEvent(env, "error", `Невалидный символ позиции: ${position.symbol}`, bot.id);
     return false;
   }
+  const bk = breakoutExitConfig(config);
   const prevBelow = Number(position.break_below ?? 0);
-  const step = breakoutStep(bars, bk ? prevBelow : (bars[bars.length - 1]?.close ?? 0) < level ? 1 : 0, level, bk ?? { lookbackBars: 240, confirmBars: 1, resetPct: 0.3, emergencyPct: 0 });
-  if (!bk) step.exit = null; // alert-only mode never sells
+  let level = Number(position.break_level ?? 0);
+  let below = prevBelow;
+  let exit: ReturnType<typeof breakoutStep>["exit"] | null = null;
+  if (!bk) {
+    // Alert-only: rolling 10-day low over the closed bars we already have.
+    // The state is just «below or not» — no confirmation counter to grow.
+    level = breakoutSupportLevel(candles, Number.MAX_SAFE_INTEGER, 240);
+    if (!(level > 0)) return false;
+    const lastClose = candles[candles.length - 1]?.close ?? 0;
+    below = lastClose > 0 && lastClose < level ? 1 : 0;
+  } else {
+    if (!(level > 0)) return false;
+    const step = breakoutStep(window, prevBelow, level, bk);
+    below = step.below;
+    exit = step.exit;
+  }
   const alerted = Number(position.break_alerted ?? 0) === 1;
-  const nowAlerted = step.below > 0;
-  if (step.below !== prevBelow || nowAlerted !== alerted) {
+  const nowAlerted = below > 0;
+  if (below !== prevBelow || nowAlerted !== alerted) {
     // Alert-only mode must not touch updated_at: the manage steps use it to
     // decide which bars are new, and the rolling alert re-checks every cycle.
     await env.DB.prepare(
@@ -163,7 +171,7 @@ async function manageBreakout(
         ? "UPDATE positions SET break_below = ?, break_alerted = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?"
         : "UPDATE positions SET break_below = ?, break_alerted = ? WHERE id = ?",
     )
-      .bind(step.below, nowAlerted ? 1 : 0, position.id)
+      .bind(below, nowAlerted ? 1 : 0, position.id)
       .run();
   }
   if (nowAlerted && !alerted) {
@@ -175,16 +183,16 @@ async function manageBreakout(
     await logEvent(env, "info", msg, position.bot_id);
     await notify(env, "alerts", msg, position.bot_id);
   }
-  if (!step.exit) return false;
+  if (!exit) return false;
   try {
     await executeSell(
       env,
       bot,
       account,
       { id: position.id, symbol, amount: position.amount, avg_price: position.avg_price, opened_at: position.opened_at },
-      step.exit.reason,
+      exit.reason,
       dryRun,
-      step.exit.price,
+      exit.price,
       position.bot_id ?? null,
     );
     return true;
@@ -698,7 +706,7 @@ async function runBot(
           // Exit check on every 1h close, ratchet on every completed 4h bar —
           // the paper's rule. The new level is persisted so the next cycle
           // starts from it (and the chart shows it).
-          if (await manageBreakout(env, bot, account, position, config, candles, window, dryRun)) {
+          if (await manageBreakout(env, bot, account, { ...position, symbol }, config, candles, window, dryRun)) {
             result.trades += 1;
             continue;
           }

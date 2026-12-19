@@ -91,6 +91,12 @@ function dbTimeMs(value: unknown): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+/** Removes a trailing « · улучш. ИИ #N» from a bot name. */
+function stripImprovementSuffix(name: string): string {
+  const base = String(name || "").replace(/\s*·\s*улучш\. ИИ #\d+\s*$/, "").trim();
+  return base || String(name || "");
+}
+
 function rowToImprovement(row: any): ImprovementView {
   const changes = parseJson<unknown>(row.changes, []);
   return {
@@ -501,6 +507,18 @@ export async function applyImprovementSwitch(
     throw new ImprovementError("Стратегия бота изменилась во время переключения — обновите страницу", 409);
   }
 
+  // The bot's name carries the improvement counter: «<имя> · улучш. ИИ #N».
+  // The counter is the number of applied improvements for this bot; a previous
+  // suffix (if any) is replaced so it never stacks.
+  const applied = await env.DB.prepare(
+    "SELECT COUNT(*) AS n FROM bot_strategy_switches WHERE bot_id = ? AND source = 'auto_improvement' AND rollback_of IS NULL",
+  )
+    .bind(bot.id)
+    .first<{ n: number }>();
+  const improvementNo = Math.max(1, Number(applied?.n || 0));
+  const nextName = `${stripImprovementSuffix(bot.name)} · улучш. ИИ #${improvementNo}`;
+  await env.DB.prepare("UPDATE bots SET name = ? WHERE id = ?").bind(nextName, bot.id).run();
+
   const switchRow = await env.DB.prepare(
     `INSERT INTO bot_strategy_switches
        (bot_id, from_strategy_id, to_strategy_id, improvement_id, source, note)
@@ -610,6 +628,12 @@ export async function rollbackSwitch(
     .run();
   if (Number(updatedBot.meta?.changes ?? 0) === 0) {
     throw new ImprovementError("Стратегия бота изменилась во время возврата — обновите страницу", 409);
+  }
+
+  // Rollback restores the name without the «улучш. ИИ #N» suffix.
+  const restoredName = stripImprovementSuffix(bot.name);
+  if (restoredName !== bot.name) {
+    await env.DB.prepare("UPDATE bots SET name = ? WHERE id = ?").bind(restoredName, bot.id).run();
   }
 
   const rollbackRow = await env.DB.prepare(
