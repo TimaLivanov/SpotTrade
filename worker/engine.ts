@@ -96,6 +96,27 @@ function protectOnlyConfig(): StrategyConfig {
   return cfg;
 }
 
+/**
+ * Bars an exit check may act on. Normally the cycle runs every minute, so a
+ * violation is seen on the bar that produced it. After a downtime (bot off,
+ * data outage, bug) the window would otherwise contain hours of old bars and
+ * an exit would be booked at the old bar's close while the market has moved
+ * (LIT: stop "filled" at the 04:00 close 2.4941, then bought back at 2.5614).
+ * So only bars that closed within the last 10 minutes (plus the forming bar)
+ * are scanned; if the price is still beyond the level now, the latest bar
+ * triggers the exit at the CURRENT price; if the price recovered, the old
+ * break is history and the position keeps working with the same stop.
+ */
+const EXIT_CATCHUP_MS = 10 * 60_000;
+
+function freshExitWindow(candles: Candle[], sinceMs: number | null, barMs: number): Candle[] {
+  const since = barsSince(candles, sinceMs);
+  const cutoff = Date.now() - EXIT_CATCHUP_MS;
+  const fresh = since.filter((c) => c.ts + barMs >= cutoff);
+  if (fresh.length) return fresh;
+  return candles.slice(-1);
+}
+
 interface ManagedPosition {
   id: number;
   symbol: string;
@@ -699,9 +720,10 @@ async function runBot(
         .first<ManagedPosition>();
 
       if (position) {
-        // Only bars since the last check matter; the current bar is always included.
+        // Only recently closed bars (and the forming one) may trigger an exit:
+        // stale bars after a downtime must not sell at an old price.
         const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
-        const window = barsSince(candles, Number.isFinite(since) ? since - 60_000 : null);
+        const window = freshExitWindow(candles, Number.isFinite(since) ? since - 60_000 : null, timeframeMs(ENTRY_TIMEFRAME));
         if (adaptive) {
           // Exit check on every 1h close, ratchet on every completed 4h bar —
           // the paper's rule. The new level is persisted so the next cycle
@@ -1140,7 +1162,7 @@ async function protectOpenPositions(
     if (candles.length < 2) continue;
 
     const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
-    const window = barsSince(candles, Number.isFinite(since) ? since - 60_000 : null);
+    const window = freshExitWindow(candles, Number.isFinite(since) ? since - 60_000 : null, timeframeMs(timeframe));
     if (ownerAdaptive && ownerConfig) {
       const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
       if (await manageBreakout(env, { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` }, account, position, ownerConfig, candles, window, dryRun)) {
