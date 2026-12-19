@@ -415,14 +415,14 @@ export default function PortfolioPage() {
               <thead className="bg-panel-2/50 text-[10px] uppercase tracking-wider text-muted">
                 <tr>
                   <th className="px-5 py-3 font-medium">Символ</th>
-                  <th className="px-5 py-3 font-medium">Кол-во</th>
+                  <th className="px-5 py-3 font-medium">PnL</th>
                   <th className="px-5 py-3 font-medium">Сумма (вход)</th>
                   <th className="px-5 py-3 font-medium">Цена входа</th>
-                  <th className="px-5 py-3 font-medium">Цена сейчас</th>
-                  <th className="px-5 py-3 font-medium">Сумма (сейчас)</th>
-                  <th className="px-5 py-3 font-medium">PnL</th>
                   <th className="px-5 py-3 font-medium">Стоп</th>
                   <th className="px-5 py-3 font-medium">Тейк</th>
+                  <th className="px-5 py-3 font-medium">Кол-во</th>
+                  <th className="px-5 py-3 font-medium">Цена сейчас</th>
+                  <th className="px-5 py-3 font-medium">Сумма (сейчас)</th>
                   <th className="px-5 py-3 font-medium text-right">Действия</th>
                 </tr>
               </thead>
@@ -443,15 +443,6 @@ export default function PortfolioPage() {
                           {position.bot_id ? `Бот #${position.bot_id}` : "Вручную"} · {position.exchange_name || position.exchange || "—"}
                         </p>
                       </td>
-                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">{formatAmount(position.amount)}</td>
-                      <td className="px-5 py-3.5 text-slate-200 tabular-nums">{formatUsd(cost)}</td>
-                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">{formatPrice(position.avg_price)}</td>
-                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">
-                        {current !== null ? formatPrice(current) : "—"}
-                      </td>
-                      <td className="px-5 py-3.5 text-slate-200 tabular-nums">
-                        {value !== null ? formatUsd(value) : "—"}
-                      </td>
                       <td className={cn("px-5 py-3.5 tabular-nums", pnlClass(unrealized))}>
                         {unrealized !== null ? (
                           <>
@@ -462,6 +453,8 @@ export default function PortfolioPage() {
                           "—"
                         )}
                       </td>
+                      <td className="px-5 py-3.5 text-slate-200 tabular-nums">{formatUsd(cost)}</td>
+                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">{formatPrice(position.avg_price)}</td>
                       <td className="px-5 py-3.5 text-red-300 tabular-nums">
                         {position.stop_loss ? (
                           <>
@@ -490,6 +483,13 @@ export default function PortfolioPage() {
                         ) : (
                           <Badge tone="warning">нет</Badge>
                         )}
+                      </td>
+                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">{formatAmount(position.amount)}</td>
+                      <td className="px-5 py-3.5 text-slate-300 tabular-nums">
+                        {current !== null ? formatPrice(current) : "—"}
+                      </td>
+                      <td className="px-5 py-3.5 text-slate-200 tabular-nums">
+                        {value !== null ? formatUsd(value) : "—"}
                       </td>
                       <td className="px-5 py-3.5">
                         <div className="flex items-center justify-end gap-1.5">
@@ -551,10 +551,10 @@ export default function PortfolioPage() {
                 <tr>
                   <th className="px-5 py-3 font-medium">Дата</th>
                   <th className="px-5 py-3 font-medium">Символ</th>
+                  <th className="px-5 py-3 font-medium">PnL</th>
                   <th className="px-5 py-3 font-medium">Сторона</th>
                   <th className="px-5 py-3 font-medium">Кол-во</th>
                   <th className="px-5 py-3 font-medium">Цена</th>
-                  <th className="px-5 py-3 font-medium">PnL</th>
                   <th className="px-5 py-3 font-medium">Режим</th>
                   <th className="px-5 py-3 font-medium">Бот</th>
                 </tr>
@@ -564,6 +564,9 @@ export default function PortfolioPage() {
                   <tr key={trade.id} className="hover:bg-white/[0.02]">
                     <td className="whitespace-nowrap px-5 py-3 text-muted">{formatDate(trade.created_at)}</td>
                     <td className="px-5 py-3 font-medium text-slate-100">{trade.symbol}</td>
+                    <td className={cn("px-5 py-3", Number(trade.pnl || 0) >= 0 ? "text-emerald-300" : "text-red-300")}>
+                      {trade.pnl === null || trade.pnl === undefined ? "—" : formatUsd(Number(trade.pnl))}
+                    </td>
                     <td className="px-5 py-3">
                       <span className={cn("inline-flex items-center gap-1", trade.side === "buy" ? "text-emerald-300" : "text-red-300")}>
                         {trade.side === "buy" ? <ArrowUpRight size={13} /> : <ArrowDownRight size={13} />}
@@ -572,9 +575,6 @@ export default function PortfolioPage() {
                     </td>
                     <td className="px-5 py-3 text-slate-300">{formatAmount(trade.amount)}</td>
                     <td className="px-5 py-3 text-slate-300">{formatPrice(trade.price)}</td>
-                    <td className={cn("px-5 py-3", Number(trade.pnl || 0) >= 0 ? "text-emerald-300" : "text-red-300")}>
-                      {trade.pnl === null || trade.pnl === undefined ? "—" : formatUsd(Number(trade.pnl))}
-                    </td>
                     <td className="px-5 py-3">
                       <Badge tone={trade.mode === "live" ? "success" : "info"}>{statusLabel(trade.mode || "dry")}</Badge>
                     </td>

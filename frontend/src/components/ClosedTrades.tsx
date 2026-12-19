@@ -310,17 +310,17 @@ export function ClosedTradesTable({
             <thead className="bg-panel-2/50 text-[10px] uppercase tracking-wider text-muted">
               <tr>
                 <th className="px-3 py-2.5 font-medium">Символ</th>
-                <th className="px-3 py-2.5 font-medium">Открыта</th>
-                <th className="px-3 py-2.5 font-medium">Закрыта</th>
-                <th className="px-3 py-2.5 text-right font-medium">Кол-во</th>
-                <th className="px-3 py-2.5 text-right font-medium">Покупка</th>
-                <th className="px-3 py-2.5 text-right font-medium">Сумма покупки</th>
-                <th className="px-3 py-2.5 text-right font-medium">Продажа</th>
-                <th className="px-3 py-2.5 text-right font-medium">Сумма продажи</th>
                 <th className="px-3 py-2.5 text-right font-medium">PnL</th>
+                <th className="px-3 py-2.5 text-right font-medium">Сумма покупки</th>
+                <th className="px-3 py-2.5 text-right font-medium">Покупка</th>
                 <th className="px-3 py-2.5 text-right font-medium">Комиссии</th>
                 <th className="px-3 py-2.5 text-right font-medium">Чистыми</th>
                 <th className="px-3 py-2.5 text-right font-medium">%</th>
+                <th className="px-3 py-2.5 font-medium">Открыта</th>
+                <th className="px-3 py-2.5 font-medium">Закрыта</th>
+                <th className="px-3 py-2.5 text-right font-medium">Кол-во</th>
+                <th className="px-3 py-2.5 text-right font-medium">Продажа</th>
+                <th className="px-3 py-2.5 text-right font-medium">Сумма продажи</th>
                 <th className="px-3 py-2.5 font-medium">Причина</th>
                 <th className="px-3 py-2.5 font-medium">Режим</th>
                 <th className="px-3 py-2.5" />
@@ -345,27 +345,14 @@ export function ClosedTradesTable({
                           <span className="ml-1.5 text-[10px] font-normal text-muted">{trade.bot_name}</span>
                         ) : null}
                       </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-muted">
-                        {trade.opened_at ? formatDate(trade.opened_at) : "—"}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-muted">{formatDate(trade.closed_at)}</td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
-                        {formatAmount(trade.amount)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
-                        {trade.buy_price ? formatPrice(trade.buy_price) : "—"}
+                      <td className={cn("whitespace-nowrap px-3 py-2.5 text-right tabular-nums", pnlClass(trade.gross_pnl ?? trade.pnl))}>
+                        {signedUsd(trade.gross_pnl ?? trade.pnl ?? 0)}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
                         {trade.buy_cost !== null ? formatUsd(trade.buy_cost) : "—"}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
-                        {formatPrice(trade.sell_price)}
-                      </td>
-                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
-                        {trade.sell_proceeds !== null ? formatUsd(trade.sell_proceeds) : "—"}
-                      </td>
-                      <td className={cn("whitespace-nowrap px-3 py-2.5 text-right tabular-nums", pnlClass(trade.gross_pnl ?? trade.pnl))}>
-                        {signedUsd(trade.gross_pnl ?? trade.pnl ?? 0)}
+                        {trade.buy_price ? formatPrice(trade.buy_price) : "—"}
                       </td>
                       <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
                         {formatUsd(trade.total_fees ?? 0)}
@@ -375,6 +362,19 @@ export function ClosedTradesTable({
                       </td>
                       <td className={cn("whitespace-nowrap px-3 py-2.5 text-right tabular-nums", pnlClass(net))}>
                         {formatPct(trade.pnl_pct)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-muted">
+                        {trade.opened_at ? formatDate(trade.opened_at) : "—"}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-muted">{formatDate(trade.closed_at)}</td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
+                        {formatAmount(trade.amount)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
+                        {formatPrice(trade.sell_price)}
+                      </td>
+                      <td className="whitespace-nowrap px-3 py-2.5 text-right tabular-nums text-slate-300">
+                        {trade.sell_proceeds !== null ? formatUsd(trade.sell_proceeds) : "—"}
                       </td>
                       <td className="max-w-[220px] truncate px-3 py-2.5 text-muted" title={trade.reason || ""}>
                         {trade.reason || "—"}
