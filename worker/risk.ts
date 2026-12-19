@@ -113,17 +113,34 @@ export async function evaluateRisk(
     return { approved: false, reason: "Некорректный стоп-лосс", quoteAmount: 0, balance, dryRun };
   }
 
+  // Open positions already lock part of the deposit. In dry-run the balance is
+  // virtual and nothing is actually deducted, so without this the bot bought
+  // 10 × 20 % = 200 % of a 1000 USDT deposit. Live free balance already excludes
+  // spent USDT, so the lock is applied only to the virtual balance.
+  let available = balance;
+  if (dryRun) {
+    const openCostRow = await env.DB.prepare(
+      "SELECT COALESCE(SUM(amount * avg_price), 0) AS cost FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
+    )
+      .bind(account.id)
+      .first<{ cost: number }>();
+    available = Math.max(0, balance - Number(openCostRow?.cost || 0));
+  }
+
   const riskAmount = (balance * risk.riskPerTradePct) / 100;
   const qtyByRisk = riskAmount / stopDistance;
   const costByRisk = qtyByRisk * signal.entry;
   const maxCost = (balance * risk.maxPositionQuotePct) / 100;
   const factor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
-  const quoteAmount = Math.min(costByRisk, maxCost) * factor;
+  const quoteAmount = Math.min(costByRisk, maxCost, available) * factor;
 
   if (quoteAmount < 5) {
+    const noFree = dryRun && available < 5 && available < Math.min(costByRisk, maxCost);
     return {
       approved: false,
-      reason: `Слишком маленький размер сделки (${quoteAmount.toFixed(2)} ${risk.quote})${factor < 1 ? ` после режима BTC ×${factor}` : ""}`,
+      reason: noFree
+        ? `Недостаточно свободного баланса: открыто позиций на ${(balance - available).toFixed(2)} из ${balance.toFixed(2)} ${risk.quote}`
+        : `Слишком маленький размер сделки (${quoteAmount.toFixed(2)} ${risk.quote})${factor < 1 ? ` после режима BTC ×${factor}` : ""}`,
       quoteAmount: 0,
       balance,
       dryRun,
