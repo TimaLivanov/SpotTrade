@@ -1576,10 +1576,50 @@ export default {
       // that failed outright is skipped for the rest of this request so the
       // 50-request invocation budget isn't spent on repeated refusals.
       const backtestVenues = ["bybit", "mexc", "okx"];
+      // Backtest history changes slowly; replaying the same 60–90 days in a
+      // second call should not hit the exchanges again. Without this, Run
+      // re-downloaded every coin (plus BTC) after Load already did, and on a
+      // mobile Telegram webview the slow fallback venues made the request
+      // exceed the webview's timeout ("Не удаётся связаться с API").
+      const BACKTEST_CACHE_TTL_MS = 6 * 60 * 60_000;
+      const backtestCacheKey = (symbol: string, limit: number) => `bt:${symbol}|1h|${limit}`;
+      const readBacktestCache = async (symbol: string, limit: number) => {
+        try {
+          const row = await env.DB.prepare(
+            "SELECT candles, fetched_at FROM candle_cache WHERE key = ?",
+          )
+            .bind(backtestCacheKey(symbol, limit))
+            .first<{ candles: string; fetched_at: number }>();
+          if (!row || Date.now() - Number(row.fetched_at || 0) >= BACKTEST_CACHE_TTL_MS) return null;
+          const candles = JSON.parse(row.candles);
+          return Array.isArray(candles) && candles.length ? (candles as Awaited<ReturnType<typeof fetchCandleHistory>>) : null;
+        } catch {
+          return null;
+        }
+      };
+      const writeBacktestCache = async (
+        symbol: string,
+        limit: number,
+        candles: Awaited<ReturnType<typeof fetchCandleHistory>>,
+        venue: string,
+      ) => {
+        try {
+          await env.DB.prepare(
+            "INSERT INTO candle_cache (key, source, candles, fetched_at) VALUES (?, ?, ?, ?) " +
+              "ON CONFLICT(key) DO UPDATE SET source = excluded.source, candles = excluded.candles, fetched_at = excluded.fetched_at",
+          )
+            .bind(backtestCacheKey(symbol, limit), `backtest:${venue}`, JSON.stringify(candles), Date.now())
+            .run();
+        } catch {
+          // cache is an optimization only
+        }
+      };
       const loadBacktestCandles = async (
         symbol: string,
         limit: number,
       ): Promise<{ candles: Awaited<ReturnType<typeof fetchCandleHistory>>; venue: string; notes: string[] }> => {
+        const cached = await readBacktestCache(symbol, limit);
+        if (cached) return { candles: cached, venue: "cache", notes: [`cache: ${cached.length} баров`] };
         let best: Awaited<ReturnType<typeof fetchCandleHistory>> = [];
         let bestVenue = "";
         let lastError = "";
@@ -1595,6 +1635,7 @@ export default {
             // A partial page-walk (venue rate limit) is usable, but another
             // venue may still fill the requested window — keep the longest.
             if (candles.length >= Math.max(150, Math.min(limit, 2000) - 10)) {
+              await writeBacktestCache(symbol, limit, candles, venue);
               return { candles, venue, notes };
             }
             lastError = `${venue}: получено баров ${candles.length}`;
@@ -1604,7 +1645,10 @@ export default {
             lastError = message;
           }
         }
-        if (best.length) return { candles: best, venue: bestVenue, notes };
+        if (best.length) {
+          await writeBacktestCache(symbol, limit, best, bestVenue);
+          return { candles: best, venue: bestVenue, notes };
+        }
         if (lastError) throw new Error(lastError);
         return { candles: [], venue: "", notes };
       };
@@ -1618,7 +1662,7 @@ export default {
           Math.min(Math.max(days*24+120,150),2280),
         );
         const candles = loaded.candles;
-        return json({ symbol, days, exchange: loaded.venue, venues: loaded.notes, complete: candles.length >= 150, cached:false, bars:candles.length, added:candles.length, progress:candles.length>=150?100:Math.floor(candles.length/2.28), candles:[], btcCandles:[] });
+        return json({ symbol, days, exchange: loaded.venue, venues: loaded.notes, complete: candles.length >= 150, cached:loaded.venue==="cache", bars:candles.length, added:candles.length, progress:candles.length>=150?100:Math.floor(candles.length/2.28), candles:[], btcCandles:[] });
       }
       if (path === "/api/v1/backtest/run" && method === "POST") {
         const body = await request.json().catch(() => ({})) as { symbols?:string[]; symbol?:string; days?:number; balance?:number; use4h?:boolean; strategy_id?:number; config_override?:any };
