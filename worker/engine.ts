@@ -965,31 +965,36 @@ async function runBot(
         } else {
           try {
             const buy = await executeBuy(env, bot, account, config, signal, risk.quoteAmount, dryRun, rowId, entryBreakout(candles, candles[candles.length - 1]?.ts ?? Date.now(), signal.entry, breakoutExitConfig(config)));
-            result.trades += 1;
-            tradeId = buy.tradeId;
-            status = "executed";
-            // One card per executed entry: levels, size, confidence and the AI's verdict.
-            await notify(
-              env,
-              "approved",
-              approvedMessage({
-                botName: bot.name,
-                symbol,
-                entry: buy.price,
-                stopLoss: signal.stop_loss,
-                takeProfit: signal.take_profit,
-                trailingStop: signal.trailing_stop ?? null,
-                amount: buy.amount,
-                cost: buy.amount * buy.price,
-                confidence: signal.confidence,
-                aiConfidence: verdict?.action === "buy" ? verdict.confidence : null,
-                reason: signal.reason,
-                dryRun,
-                tradeId,
-                addedToPosition: buy.addedToPosition,
-              }),
-              bot.id,
-            );
+            if (buy.skipped) {
+              status = "rejected";
+              rejection = buy.reason || "Лимитная заявка (maker) не исполнилась";
+            } else {
+              result.trades += 1;
+              tradeId = buy.tradeId;
+              status = "executed";
+              // One card per executed entry: levels, size, confidence and the AI's verdict.
+              await notify(
+                env,
+                "approved",
+                approvedMessage({
+                  botName: bot.name,
+                  symbol,
+                  entry: buy.price,
+                  stopLoss: signal.stop_loss,
+                  takeProfit: signal.take_profit,
+                  trailingStop: signal.trailing_stop ?? null,
+                  amount: buy.amount,
+                  cost: buy.amount * buy.price,
+                  confidence: signal.confidence,
+                  aiConfidence: verdict?.action === "buy" ? verdict.confidence : null,
+                  reason: signal.reason,
+                  dryRun,
+                  tradeId,
+                  addedToPosition: buy.addedToPosition,
+                }),
+                bot.id,
+              );
+            }
           } catch (error) {
             status = "error";
             rejection = `Ошибка ордера: ${error instanceof Error ? error.message : error}`;

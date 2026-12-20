@@ -1432,6 +1432,193 @@ export async function marketBuyQuote(
   throw new Error(`Unsupported exchange ${account.exchange}`);
 }
 
+interface BybitSpotFilter {
+  at: number;
+  tickSize: number;
+  basePrecision: number;
+  minOrderQty: number;
+  minOrderAmt: number;
+}
+
+const bybitFilterCache = new Map<string, BybitSpotFilter>();
+const BYBIT_FILTER_TTL_MS = 10 * 60_000;
+
+function stepDecimals(step: number): number {
+  if (!(step > 0)) return 0;
+  const text = step.toFixed(12).replace(/0+$/, "").replace(/\.$/, "");
+  const dot = text.indexOf(".");
+  return dot === -1 ? 0 : text.length - dot - 1;
+}
+
+function floorToStep(value: number, step: number): number {
+  if (!(step > 0)) return value;
+  const decimals = stepDecimals(step);
+  const factor = 10 ** decimals;
+  const stepInt = Math.max(1, Math.round(step * factor));
+  return (Math.floor((value * factor) / stepInt) * stepInt) / factor;
+}
+
+function ceilToStep(value: number, step: number): number {
+  if (!(step > 0)) return value;
+  const decimals = stepDecimals(step);
+  const factor = 10 ** decimals;
+  const stepInt = Math.max(1, Math.round(step * factor));
+  return (Math.ceil((value * factor) / stepInt) * stepInt) / factor;
+}
+
+async function bybitSpotFilter(account: ExchangeAccount, market: string): Promise<BybitSpotFilter> {
+  const key = `${market}:${account.is_testnet ? 1 : 0}`;
+  const cached = bybitFilterCache.get(key);
+  if (cached && Date.now() - cached.at < BYBIT_FILTER_TTL_MS) return cached;
+  const base = baseUrl("bybit", !!account.is_testnet);
+  const data = await fetchJson(`${base}/v5/market/instruments-info?category=spot&symbol=${market}`);
+  if (data.retCode !== 0) throw new Error(`${data.retCode}: ${data.retMsg}`);
+  const row = data.result?.list?.[0];
+  if (!row) throw new Error(`Bybit: инструмент ${market} не найден`);
+  const filter: BybitSpotFilter = {
+    at: Date.now(),
+    tickSize: Number(row.priceFilter?.tickSize || 0),
+    basePrecision: Number(row.lotSizeFilter?.basePrecision || 0),
+    minOrderQty: Number(row.lotSizeFilter?.minOrderQty || 0),
+    minOrderAmt: Number(row.lotSizeFilter?.minOrderAmt || 0),
+  };
+  bybitFilterCache.set(key, filter);
+  return filter;
+}
+
+/**
+ * Maker-only entry for Bybit spot. A limit buy is placed at the current best
+ * bid, polled briefly for a fill, then cancelled if it did not fill — an
+ * unfilled entry is skipped rather than chased with a taker market order.
+ * Returns null when no maker fill happened.
+ */
+export async function limitBuyBybit(
+  account: ExchangeAccount,
+  env: Env,
+  symbol: string,
+  quoteAmount: number,
+): Promise<OrderResult | null> {
+  if (account.exchange !== "bybit") return null;
+  const creds = await credentialsOf(account, env);
+  const market = toExchangeSymbol("bybit", symbol);
+  const base = baseUrl("bybit", !!account.is_testnet);
+
+  const [filter, ticker] = await Promise.all([
+    bybitSpotFilter(account, market),
+    fetchJson(`${base}/v5/market/tickers?category=spot&symbol=${market}`).catch(() => null),
+  ]);
+  const tick = ticker?.result?.list?.[0];
+  const last = Number(tick?.lastPrice || 0);
+  const bid = Number(tick?.bid1Price || 0) || last;
+  if (!(bid > 0)) throw new Error(`Bybit: нет цены ${market}`);
+
+  const limitPrice = floorToStep(Math.min(bid, last || bid), filter.tickSize || 0);
+  if (!(limitPrice > 0)) throw new Error(`Bybit: некорректная цена лимита ${market}`);
+  const decimals = stepDecimals(filter.basePrecision || 0);
+  let qty = floorToStep(quoteAmount / limitPrice, filter.basePrecision || 0);
+  if (filter.minOrderAmt > 0 && qty * limitPrice < filter.minOrderAmt) {
+    qty = ceilToStep(Math.max(filter.minOrderAmt / limitPrice, filter.minOrderQty), filter.basePrecision || 0);
+  }
+  if (qty <= 0 || qty < filter.minOrderQty) return null;
+
+  const ts = Date.now().toString();
+  const recv = "20000";
+  const body = JSON.stringify({
+    category: "spot",
+    symbol: market,
+    side: "Buy",
+    orderType: "Limit",
+    qty: qty.toFixed(decimals),
+    price: limitPrice.toFixed(stepDecimals(filter.tickSize || 0)),
+    timeInForce: "GTC",
+  });
+  const sign = await hmacSha256Hex(creds.apiSecret, ts + creds.apiKey + recv + body);
+  const created = await fetchJson(`${base}/v5/order/create`, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-BAPI-API-KEY": creds.apiKey,
+      "X-BAPI-TIMESTAMP": ts,
+      "X-BAPI-RECV-WINDOW": recv,
+      "X-BAPI-SIGN": sign,
+    },
+    body,
+  });
+  if (created.retCode !== 0) throw new Error(`${created.retCode}: ${created.retMsg}`);
+  const orderId = String(created.result?.orderId || "");
+  if (!orderId) throw new Error("Bybit: нет orderId лимитной заявки");
+
+  const authHeaders = async (query: string) => {
+    const t = Date.now().toString();
+    const s = await hmacSha256Hex(creds.apiSecret, t + creds.apiKey + recv + query);
+    return {
+      "X-BAPI-API-KEY": creds.apiKey,
+      "X-BAPI-TIMESTAMP": t,
+      "X-BAPI-RECV-WINDOW": recv,
+      "X-BAPI-SIGN": s,
+    };
+  };
+  const query = `category=spot&symbol=${market}&orderId=${orderId}`;
+  const cancel = async () => {
+    try {
+      const cancelBody = JSON.stringify({ category: "spot", symbol: market, orderId });
+      const t = Date.now().toString();
+      const s = await hmacSha256Hex(creds.apiSecret, t + creds.apiKey + recv + cancelBody);
+      await fetchJson(`${base}/v5/order/cancel`, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-BAPI-API-KEY": creds.apiKey,
+          "X-BAPI-TIMESTAMP": t,
+          "X-BAPI-RECV-WINDOW": recv,
+          "X-BAPI-SIGN": s,
+        },
+        body: cancelBody,
+      });
+    } catch {
+      // Best effort: a filled/expired order cannot be cancelled anyway.
+    }
+  };
+
+  let row: any = null;
+  for (const wait of [900, 1800]) {
+    await sleep(wait);
+    try {
+      const data = await fetchJson(`${base}/v5/order/realtime?${query}`, { headers: await authHeaders(query) });
+      if (data.retCode !== 0) continue;
+      row = data.result?.list?.[0] || null;
+      const status = String(row?.orderStatus || "");
+      if (status === "Filled" || Number(row?.cumExecQty || 0) > 0 || status === "Cancelled" || status === "Rejected") break;
+    } catch {
+      // try one more poll
+    }
+  }
+
+  const filledQty = Number(row?.cumExecQty || 0);
+  const status = String(row?.orderStatus || "");
+  if (!(filledQty > 0)) {
+    if (status !== "Cancelled" && status !== "Rejected") await cancel();
+    return null;
+  }
+  if (status !== "Filled") await cancel();
+
+  const avgPrice = Number(row?.avgPrice || 0) || limitPrice;
+  const cost = Number(row?.cumExecValue || 0) || filledQty * avgPrice;
+  const reportedFee = Number(row?.cumExecFee || 0);
+  // Bybit's order endpoint often omits the fee; record the standard maker rate
+  // instead of zero so the demo/live statistics never flatter the result.
+  const fee = reportedFee > 0 ? reportedFee : cost * 0.001;
+  return {
+    id: orderId,
+    amount: filledQty,
+    price: avgPrice,
+    cost,
+    fee,
+    raw: row,
+    status: status || "Filled",
+  };
+}
+
 export async function marketSellBase(
   account: ExchangeAccount,
   env: Env,

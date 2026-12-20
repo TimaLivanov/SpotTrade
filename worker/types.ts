@@ -96,7 +96,16 @@ export interface StrategyConfig {
     maxRiskMultiplier: number;
   };
   ai: { enabled: boolean; confirm: boolean; minConfidence: number };
-  execution: { mode: "signal" | "dry" | "live" };
+  execution: {
+    mode: "signal" | "dry" | "live";
+    /**
+     * Live entry order type on Bybit: "limit" places a maker limit at the best
+     * bid and skips the entry if it does not fill; "market" keeps the old
+     * taker behaviour. Demo (dry) always simulates the conservative market
+     * cost model regardless of this flag.
+     */
+    entryOrder: "market" | "limit";
+  };
 }
 
 /**
@@ -274,7 +283,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     maxRiskMultiplier: 1.2,
   },
   ai: { enabled: true, confirm: true, minConfidence: 0.6 },
-  execution: { mode: "dry" },
+  execution: { mode: "dry", entryOrder: "limit" },
 };
 
 export function mergeConfig(raw: unknown): StrategyConfig {

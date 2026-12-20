@@ -1,5 +1,5 @@
 import { logEvent } from "./db";
-import { fetchPrice, marketBuyQuote, marketSellBase } from "./exchanges";
+import { fetchPrice, limitBuyBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
 import { protectiveLevels } from "./exits";
 import { notify, sellMessage } from "./notify";
 import type { Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
@@ -74,7 +74,7 @@ export async function executeBuy(
   signalId: number | null = null,
   /** Breakout mode (level_exit.ts): frozen support level + widened emergency stop. */
   breakout?: { level: number; emergencyStop: number } | null,
-): Promise<{ tradeId: number; price: number; amount: number; addedToPosition: boolean }> {
+): Promise<{ tradeId: number; price: number; amount: number; addedToPosition: boolean; skipped?: boolean; reason?: string }> {
   const symbol = signal.symbol;
   let price = signal.entry;
   let amount = quoteAmount / price;
@@ -102,7 +102,22 @@ export async function executeBuy(
   }
 
   if (!dryRun) {
-    const order = await marketBuyQuote(account, env, symbol, quoteAmount);
+    // Live Bybit entries prefer a maker limit at the best bid. When the budget
+    // is too tight for create + poll + optional cancel, fall back to market.
+    const maker = config.execution.entryOrder !== "market" && account.exchange === "bybit" && subrequestBudgetLeft() >= 5;
+    let order = maker ? await limitBuyBybit(account, env, symbol, quoteAmount) : null;
+    if (maker && !order) {
+      await logEvent(env, "info", `Лимитка ${symbol} не исполнилась — вход пропущен (maker)`, bot.id);
+      return {
+        tradeId: 0,
+        price: 0,
+        amount: 0,
+        addedToPosition: false,
+        skipped: true,
+        reason: "Лимитная заявка (maker) не исполнилась за отведённое время",
+      };
+    }
+    if (!order) order = await marketBuyQuote(account, env, symbol, quoteAmount);
     price = order.price || price;
     amount = order.amount || amount;
     cost = order.cost || quoteAmount;
