@@ -59,7 +59,7 @@ class SpotGateway:
         return self
 
     def require_spot(self, symbol: str) -> dict[str, Any]:
-        market = self.markets.get(symbol) or self.client.markets.get(symbol)
+        market = self.markets.get(symbol) or (self.client.markets or {}).get(symbol)
         if market is None:
             raise SpotOnlyError(f"Unknown symbol {symbol!r} on {self.exchange_id}")
         if not market.get("spot") or market.get("contract"):
