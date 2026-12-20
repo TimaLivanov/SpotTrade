@@ -23,6 +23,7 @@ import {
   toCanonicalSymbol,
 } from "./exchanges";
 import { evaluateEntry } from "./strategy";
+import { loadCoinProfiles, normalizeCoinStyle } from "./profiles";
 import { aggregateCandles, ENTRY_TIMEFRAME, higherTrend, TREND_TIMEFRAME } from "./timeframes";
 import type { Bot, BotConfig, BotRow, Candle, D1Database, Env, ExchangeAccount, ExecutionOutcome, Position, StrategyConfig } from "./types";
 import { DEFAULT_CONFIG, mergeConfig } from "./types";
@@ -871,6 +872,15 @@ export default {
             .first<any>();
           if (!updated) return error("Не удалось обновить стратегию", 500);
 
+          // A bot always carries the exact name of the strategy it runs.
+          if (name !== current.name) {
+            await env.DB.prepare(
+              "UPDATE bots SET name = ?, updated_at = CURRENT_TIMESTAMP WHERE strategy_id = ?",
+            )
+              .bind(name, id)
+              .run();
+          }
+
           // Only a real parameter change is a version; renaming or parking is not.
           if (paramsChanged) {
             await recordVersion(
@@ -1234,10 +1244,11 @@ export default {
           mode?: string;
           auto_select?: boolean;
           auto_select_count?: number;
+          auto_select_disjoint?: boolean;
           is_active?: boolean;
         };
         
-        if (!body.name) return error("Bot name required");
+        if (!body.name && !body.strategy_id) return error("Bot name required");
         if (!body.exchange_account_id) return error("Exchange account required");
         
         // Check if exchange account exists and is active
@@ -1247,29 +1258,33 @@ export default {
         if (!exchange) return error("Exchange account not found", 404);
         if (exchange.is_active !== 1) return error("Exchange account is not active");
         
-        // Check if strategy exists and is active
+        // A bot on a strategy always carries the strategy's exact name: the UI
+        // asks the user only for the strategy, not for a second label to sync.
+        let botName = String(body.name || "").trim();
         if (body.strategy_id) {
           const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
             .bind(body.strategy_id)
             .first<any>();
           if (!strategy) return error("Strategy not found", 404);
           if (strategy.is_active !== 1) return error("Strategy is not active");
+          botName = String(strategy.name);
         }
         
         const created = await env.DB.prepare(
           `INSERT INTO bots 
-          (name, exchange_account_id, strategy_id, symbols, mode, auto_select, auto_select_count, status, created_at, updated_at) 
-          VALUES (?, ?, ?, ?, ?, ?, ?, 'stopped', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) 
+          (name, exchange_account_id, strategy_id, symbols, mode, auto_select, auto_select_count, auto_select_disjoint, status, created_at, updated_at) 
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) 
           RETURNING *`
         )
           .bind(
-            String(body.name),
+            botName,
             body.exchange_account_id,
             body.strategy_id,
             JSON.stringify((body.symbols || []).filter((symbol) => isTradableBase(String(symbol).split("/")[0]))),
             body.mode || "ai",
             body.auto_select ? 1 : 0,
             body.auto_select_count || 0,
+            body.auto_select_disjoint ? 1 : 0,
           )
           .first<any>();
         
@@ -1291,6 +1306,7 @@ export default {
             mode?: string;
             auto_select?: boolean;
             auto_select_count?: number;
+            auto_select_disjoint?: boolean;
             is_active?: boolean;
           };
           
@@ -1309,28 +1325,40 @@ export default {
           }
           
           // Check if strategy exists and is active (if provided)
+          let strategyName: string | null = null;
+          const nextStrategyId = body.strategy_id !== undefined ? body.strategy_id : current.strategy_id;
           if (body.strategy_id !== undefined) {
             const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
               .bind(body.strategy_id)
               .first<any>();
             if (!strategy) return error("Strategy not found", 404);
             if (strategy.is_active !== 1) return error("Strategy is not active");
+            strategyName = String(strategy.name);
+          } else if (nextStrategyId) {
+            const strategy = await env.DB.prepare("SELECT name FROM strategies WHERE id = ?")
+              .bind(nextStrategyId)
+              .first<{ name: string }>();
+            strategyName = strategy ? String(strategy.name) : null;
           }
+          const nextName = strategyName ?? String(body.name ?? current.name);
           
           const updated = await env.DB.prepare(
             `UPDATE bots 
             SET name = ?, exchange_account_id = ?, strategy_id = ?, symbols = ?, 
-                mode = ?, auto_select = ?, auto_select_count = ?, updated_at = CURRENT_TIMESTAMP 
+                mode = ?, auto_select = ?, auto_select_count = ?, auto_select_disjoint = ?, updated_at = CURRENT_TIMESTAMP 
             WHERE id = ?`
           )
             .bind(
-              body.name ?? current.name,
+              nextName,
               body.exchange_account_id ?? current.exchange_account_id,
               body.strategy_id ?? current.strategy_id,
               JSON.stringify((body.symbols !== undefined ? parseSymbols(body.symbols) : parseSymbols(current.symbols)).filter((symbol) => isTradableBase(symbol.split("/")[0]))),
               body.mode ?? current.mode,
               body.auto_select !== undefined ? (body.auto_select ? 1 : 0) : current.auto_select,
               body.auto_select_count ?? current.auto_select_count,
+              body.auto_select_disjoint !== undefined
+                ? (body.auto_select_disjoint ? 1 : 0)
+                : Number(current.auto_select_disjoint ?? 0),
               id,
             )
             .run();
@@ -1945,6 +1973,9 @@ export default {
           // (mergeConfig inside backtestSymbol normalizes the result).
           rawConfig = body.config_override ? deepMergeConfig(base, body.config_override) : base;
         }
+        // Profile bot (B): every coin runs the template of its daily style.
+        const baseConfig = mergeConfig(rawConfig);
+        const coinProfiles = baseConfig.kind === "profile" ? await loadCoinProfiles(env) : null;
         for (const symbol of symbols) {
           let candles: Awaited<ReturnType<typeof fetchCandleHistory>>;
           try {
@@ -1973,7 +2004,8 @@ export default {
             }
           }
           try {
-            const report = await backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles, env });
+            const profileStyle = coinProfiles ? normalizeCoinStyle(coinProfiles.get(symbol)?.style) : undefined;
+            const report = await backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles, env, profileStyle });
             reports.push(report);
           } catch (cause) {
             skipped.push({ symbol, reason: `ошибка расчёта: ${cause instanceof Error ? cause.message : "неизвестная ошибка"}` });

@@ -24,6 +24,16 @@ import {
   tradablePairs,
   type Ticker,
 } from "./exchanges";
+import {
+  applyStyle,
+  classifyCoinStyle,
+  isAdaptiveEngine,
+  normalizeCoinStyle,
+  saveCoinProfiles,
+  styleLabel,
+  type CoinProfileRow,
+  type StyleReading,
+} from "./profiles";
 import { relativeStrength } from "./indicators";
 import { notify } from "./notify";
 import { DAILY_TIMEFRAME, timeframeMs } from "./timeframes";
@@ -130,8 +140,10 @@ function parseSymbols(raw: string | null | undefined): string[] {
 }
 
 function strengthParams(config: StrategyConfig): { windowDays: number; rsMin: number } {
-  if (config.kind === "adaptive") {
-    const p = config.indicators.adaptive;
+  if (isAdaptiveEngine(config)) {
+    // A style bot reads the strength window from its own style template.
+    const effective = config.kind === "style" && config.style ? applyStyle(config, config.style) : config;
+    const p = effective.indicators.adaptive;
     return {
       windowDays: p.rsDays > 0 ? Math.round(p.rsDays) : DEFAULT_WINDOW_DAYS,
       rsMin: p.rsMin > 0 ? p.rsMin : 1,
@@ -150,10 +162,14 @@ export async function autoSelectCoins(
   account: ExchangeAccount,
   config: StrategyConfig,
   openSymbols: Set<string>,
+  forbidden: Set<string> = new Set(),
 ): Promise<AutoSelectOutcome> {
   const { windowDays, rsMin } = strengthParams(config);
   const count = normalizeCount(bot.auto_select_count);
   const current = parseSymbols(bot.symbols);
+  // A disjoint bot must not pick coins another running bot holds, so it looks
+  // deeper than the default top-30 pool to still find `count` candidates.
+  const poolCap = forbidden.size ? Math.max(POOL_CAP, count + forbidden.size + 4) : POOL_CAP;
   const paused = allSourcesPaused();
   if (paused) return { skipped: `источники данных на паузе (${paused})` };
   if (subrequestBudgetLeft() < AUTO_SELECT_MIN_BUDGET) {
@@ -165,10 +181,17 @@ export async function autoSelectCoins(
   // candidates fill the rest of the pool up to the cap. A current coin the venue
   // no longer lists is not fetched — it is dropped by the pair check below.
   const pool: string[] = [];
-  for (const s of current) if (pairs.has(s) && !pool.includes(s)) pool.push(s);
+  for (const s of current) {
+    if (!pairs.has(s) || pool.includes(s)) continue;
+    // A forbidden coin without an open position is dropped before reading its
+    // history: the review does not need it and every miss costs a request.
+    if (forbidden.has(s) && !openSymbols.has(s)) continue;
+    pool.push(s);
+  }
   for (const t of tickers) {
-    if (pool.length >= POOL_CAP) break;
-    if (t.symbol !== BENCHMARK && !pool.includes(t.symbol)) pool.push(t.symbol);
+    if (pool.length >= poolCap) break;
+    if (t.symbol === BENCHMARK || forbidden.has(t.symbol) || pool.includes(t.symbol)) continue;
+    pool.push(t.symbol);
   }
 
   const dayStart = Math.floor(Date.now() / timeframeMs(DAILY_TIMEFRAME)) * timeframeMs(DAILY_TIMEFRAME);
@@ -186,6 +209,7 @@ export async function autoSelectCoins(
   }
 
   const rs = new Map<string, number | null>();
+  const styles = new Map<string, StyleReading>();
   for (const symbol of pool) {
     if (subrequestBudgetLeft() < 1) {
       return { skipped: `исчерпан бюджет запросов (${rs.size} из ${pool.length} монет оценено)` };
@@ -193,16 +217,29 @@ export async function autoSelectCoins(
     try {
       const closes = closedCloses(await fetchCandles(env, account.exchange, symbol, DAILY_TIMEFRAME, DAILY_LIMIT));
       rs.set(symbol, closes.length > windowDays ? relativeStrength(closes, btcCloses, windowDays) : null);
+      if (closes.length >= 16) styles.set(symbol, classifyCoinStyle(closes));
     } catch {
       rs.set(symbol, null);
     }
   }
+  // Profiles are refreshed for every coin that had daily history, so the
+  // profile bot (kind "profile") and style bots share one daily classification.
+  await saveCoinProfiles(
+    env,
+    [...styles.entries()].map(([symbol, s]) => ({ symbol, ...s }) as CoinProfileRow),
+  );
+  const requiredStyle = config.kind === "style" ? normalizeCoinStyle(config.style) : null;
 
   const ranked = [...rs.entries()]
     .filter((e): e is [string, number] => e[1] !== null && Number.isFinite(e[1]))
     .sort((a, b) => b[1] - a[1]);
   const rank = new Map(ranked.map(([s], i) => [s, i + 1] as const));
-  const target = ranked.filter(([s]) => (rs.get(s) ?? 0) >= rsMin).slice(0, count).map(([s]) => s);
+  const target = ranked
+    .filter(([s]) => !forbidden.has(s) && (rs.get(s) ?? 0) >= rsMin)
+    .filter(([s]) => !requiredStyle || styles.get(s)?.style === requiredStyle)
+    .filter(([s]) => config.kind !== "profile" || styles.get(s)?.style !== "avoid")
+    .slice(0, count)
+    .map(([s]) => s);
 
   // No reading at all means the venue gave no daily data (a 30-second OKX pause
   // hit mid-review, empty pages). Writing the empty result over a working
@@ -222,8 +259,27 @@ export async function autoSelectCoins(
     const value = rs.get(symbol) ?? null;
     const r = rank.get(symbol);
     if (openSymbols.has(symbol)) {
+      // An open position always stays until it is closed, even if the coin is
+      // forbidden now — selling a winner only to satisfy the list is worse.
       held.push({ symbol, rs: value, reason: "открытая позиция" });
       kept.push(symbol);
+      continue;
+    }
+    if (forbidden.has(symbol)) {
+      removed.push({ symbol, rs: null, reason: "монета уже у другого бота (непересекающийся список)" });
+      continue;
+    }
+    if (requiredStyle && styles.get(symbol)?.style !== requiredStyle) {
+      const found = styles.get(symbol)?.style;
+      removed.push({
+        symbol,
+        rs: value,
+        reason: found ? `стиль «${styleLabel(found)}» ≠ «${styleLabel(requiredStyle)}»` : "нет стиля монеты",
+      });
+      continue;
+    }
+    if (config.kind === "profile" && styles.get(symbol)?.style === "avoid") {
+      removed.push({ symbol, rs: value, reason: "профиль монеты: «Не торговать» (падение)" });
       continue;
     }
     if (symbol === BENCHMARK) {
@@ -251,7 +307,12 @@ export async function autoSelectCoins(
   for (const symbol of target) {
     if (kept.includes(symbol)) continue;
     if (kept.length >= count) break;
-    added.push({ symbol, rs: rs.get(symbol) ?? null, reason: `ранг ${rank.get(symbol)} по силе за ${windowDays} дн.` });
+    const coinStyle = config.kind === "profile" ? styles.get(symbol)?.style : requiredStyle;
+    added.push({
+      symbol,
+      rs: rs.get(symbol) ?? null,
+      reason: `ранг ${rank.get(symbol)} по силе за ${windowDays} дн.${coinStyle ? ` · стиль «${styleLabel(coinStyle)}»` : ""}`,
+    });
     kept.push(symbol);
   }
   // Strongest first; coins without a reading (held with no data) go last.
@@ -335,7 +396,22 @@ export async function runAutoSelectForBot(env: Env, botId: number): Promise<Auto
     .bind(botId)
     .all<{ symbol: string }>();
   const open = new Set(results.map((r) => toCanonicalSymbol(r.symbol)));
-  return autoSelectCoins(env, bot, account, config, open);
+  const forbidden = new Set<string>();
+  if (Number(bot.auto_select_disjoint ?? 0) === 1) {
+    const { results: peers } = await env.DB.prepare(
+      "SELECT symbols FROM bots WHERE id != ? AND status = 'running'",
+    )
+      .bind(botId)
+      .all<{ symbols: string | null }>();
+    for (const peer of peers) for (const s of parseSymbols(peer.symbols)) forbidden.add(s);
+    const { results: peerPositions } = await env.DB.prepare(
+      "SELECT DISTINCT symbol FROM positions WHERE status = 'open' AND amount > 0 AND bot_id IS NOT NULL AND bot_id != ?",
+    )
+      .bind(botId)
+      .all<{ symbol: string }>();
+    for (const row of peerPositions) forbidden.add(toCanonicalSymbol(row.symbol));
+  }
+  return autoSelectCoins(env, bot, account, config, open, forbidden);
 }
 
 /**

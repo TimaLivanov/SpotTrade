@@ -1,3 +1,4 @@
+import { isAdaptiveEngine } from "./profiles";
 import { groqChat, parseJsonObject } from "./ai";
 import { applyChanges, TUNABLE, tunableList, validateChanges, type SuggestionChange } from "./lessons";
 import type { Env, StrategyConfig } from "./types";
@@ -207,7 +208,7 @@ export function relevantTunables(config: StrategyConfig): Array<{ path: string; 
   const ind = config.indicators;
   // AdaptiveTrend has its own parameter set; the classic indicator switches
   // are meaningless for it and must not be offered to the model.
-  if (config.kind === "adaptive") {
+  if (isAdaptiveEngine(config)) {
     return tunableList(config)
       .filter((t) => t.path.startsWith("indicators.adaptive."))
       .map((t) => ({ ...t, boolean: !!TUNABLE[t.path]?.boolean }));
@@ -237,7 +238,7 @@ export function relevantTunables(config: StrategyConfig): Array<{ path: string; 
 
 function describeIndicators(config: StrategyConfig): string {
   const i = config.indicators;
-  if (config.kind === "adaptive") {
+  if (isAdaptiveEngine(config)) {
     const a = i.adaptive;
     const parts = [
       `AdaptiveTrend: момент 4h за ${a.lookback} бар(а) > ${a.entryThreshold} %`,

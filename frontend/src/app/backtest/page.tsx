@@ -206,7 +206,7 @@ export default function BacktestPage() {
   const selected = useMemo(() => strategies.find((s) => String(s.id) === strategyId) ?? null, [strategies, strategyId]);
   // AdaptiveTrend decides on the 4h bar itself; the engine's 4h gate is not a
   // user option for it (the backtest shows it as a fixed "on").
-  const isAdaptive = selected?.kind === "adaptive";
+  const isAdaptive = Boolean(selected && ["adaptive", "profile", "style"].includes(selected.kind ?? ""));
 
   /** Park a strategy in drafts or bring it back; bots only trade active ones. */
   async function toggleDraft(strategy: Strategy, active: boolean) {

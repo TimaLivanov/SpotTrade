@@ -54,12 +54,28 @@ function fmtValue(value: unknown): string {
   return String(value);
 }
 
+function isAdaptiveKind(strategy: Strategy): boolean {
+  return ["adaptive", "profile", "style"].includes(strategy.kind ?? "");
+}
+
+const STYLE_NAMES: Record<string, string> = {
+  trend: "Тренд",
+  momentum: "Импульс",
+  flat: "Флэт",
+  avoid: "Не торговать",
+};
+
 function strategySummary(strategy: Strategy): string {
   const p = strategy.params;
-  if (strategy.kind === "adaptive") {
+  if (isAdaptiveKind(strategy)) {
     const a = p.indicators?.adaptive;
-    if (!a) return "AdaptiveTrend";
-    return [
+    if (!a) return strategy.kind === "profile" ? "Профили монет" : "AdaptiveTrend";
+    const prefix = strategy.kind === "profile"
+      ? "профиль монеты · "
+      : strategy.kind === "style"
+        ? `стиль ${STYLE_NAMES[p.style ?? ""] ?? p.style ?? "—"} · `
+        : "";
+    return prefix + [
       `момент ${a.lookback} бар · порог ${a.entryThreshold}%`,
       `стоп ${a.initialStopMult}×ATR · трейлинг ${a.atrMult}×ATR`,
       a.btcGate === false ? "фильтры BTC выкл" : `BTC-фильтр вкл`,
@@ -559,11 +575,26 @@ export default function StrategiesPage() {
               <CardHeader
                 icon={<Layers size={16} />}
                 title={strategy.name}
-                description={strategy.description || (strategy.kind === "adaptive" ? "AdaptiveTrend" : "Classic")}
+                description={
+                  strategy.description ||
+                  (strategy.kind === "adaptive"
+                    ? "AdaptiveTrend"
+                    : strategy.kind === "profile"
+                      ? "Профили монет (B)"
+                      : strategy.kind === "style"
+                        ? `Стиль: ${STYLE_NAMES[strategy.params.style ?? ""] ?? "—"}`
+                        : "Classic")
+                }
                 action={
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge tone={strategy.kind === "adaptive" ? "info" : "neutral"}>
-                      {strategy.kind === "adaptive" ? "Adaptive" : "Classic"}
+                    <Badge tone={isAdaptiveKind(strategy) ? "info" : "neutral"}>
+                      {strategy.kind === "profile"
+                        ? "Профили"
+                        : strategy.kind === "style"
+                          ? "Стиль"
+                          : strategy.kind === "adaptive"
+                            ? "Adaptive"
+                            : "Classic"}
                     </Badge>
                     {strategy.is_active ? <Badge tone="success">активна</Badge> : <Badge tone="warning">черновик</Badge>}
                   </div>

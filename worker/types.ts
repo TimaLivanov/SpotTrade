@@ -15,16 +15,29 @@ export interface Env {
 
 export type IndicatorName = "ema" | "rsi" | "macd" | "bb" | "volume" | "atr";
 
+/** Per-coin trading style: sees trend, momentum (burst), flat/range, or avoid. */
+export const STYLES = ["trend", "momentum", "flat", "avoid"] as const;
+export type CoinStyle = (typeof STYLES)[number];
+export const STYLE_LABELS: Record<CoinStyle, string> = {
+  trend: "Тренд",
+  momentum: "Импульс",
+  flat: "Флэт",
+  avoid: "Не торговать",
+};
+
 export interface StrategyConfig {
   /** Fixed for every strategy: 1h entry inside a 4h direction. Not a setting. */
   timeframe: string;
   /**
-   * Which entry/exit logic runs: "classic" (indicator conditions) or
-   * "adaptive" (AdaptiveTrend momentum + ATR trailing stop). Copied from the
-   * strategy row by resolveBotConfig; defaults to classic so every stored
-   * config keeps working unchanged.
+   * Which entry/exit logic runs:
+   *  - "classic" (indicator conditions);
+   *  - "adaptive" (AdaptiveTrend momentum + ATR trailing stop);
+   *  - "profile" (B): AdaptiveTrend with the per-coin style template applied;
+   *  - "style"   (C): AdaptiveTrend with one style template for every coin.
    */
-  kind: "classic" | "adaptive";
+  kind: "classic" | "adaptive" | "profile" | "style";
+  /** For kind "style": which style this bot trades. */
+  style?: CoinStyle;
   symbols: string[];
   indicators: {
     ema: { enabled: boolean; fast: number; slow: number };
@@ -214,6 +227,8 @@ export interface BotRow {
   auto_select?: number;
   auto_select_count?: number;
   auto_select_at?: string | null;
+  /** 1 = auto-select never picks coins already held by another running bot. */
+  auto_select_disjoint?: number;
   /** JSON of the last AutoSelectResult. */
   auto_select_result?: string | null;
   created_at: string;
@@ -292,10 +307,16 @@ export function mergeConfig(raw: unknown): StrategyConfig {
   const base: StrategyConfig = JSON.parse(JSON.stringify(DEFAULT_CONFIG));
   if (!cfg || typeof cfg !== "object") return base;
   const src = cfg as Partial<StrategyConfig>;
+  const kind =
+    src.kind === "adaptive" || src.kind === "profile" || src.kind === "style"
+      ? src.kind
+      : "classic";
+  const style = STYLES.includes(src.style as CoinStyle) ? (src.style as CoinStyle) : undefined;
   return {
     ...base,
     ...src,
-    kind: src.kind === "adaptive" ? "adaptive" : "classic",
+    kind,
+    style,
     symbols: Array.isArray(src.symbols) && src.symbols.length ? src.symbols.map(String) : base.symbols,
     timeframe: ENTRY_TIMEFRAME,
     indicators: {

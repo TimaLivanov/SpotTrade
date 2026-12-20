@@ -25,11 +25,14 @@ function StrategyFacts({ strategy }: { strategy: Strategy | undefined }) {
   const a = strategy?.params?.indicators?.adaptive;
   if (!a) return null;
   const btcOff = a.btcGate === false;
+  const styleNames: Record<string, string> = { trend: "Тренд", momentum: "Импульс", flat: "Флэт", avoid: "Не торговать" };
   const items: Array<{ text: string; tone?: "warn" | "ok" }> = [
     { text: `сила к BTC: ${a.rsDays} дн.` },
     { text: `трейлинг ${a.atrMult}×ATR` },
     { text: `стоп ${a.initialStopMult}×ATR` },
   ];
+  if (strategy?.kind === "profile") items.unshift({ text: "профиль по стилю монеты", tone: "ok" });
+  if (strategy?.kind === "style") items.unshift({ text: `стиль: ${styleNames[strategy.params.style ?? ""] ?? "—"}`, tone: "ok" });
   if (a.coinMomentumDays > 0) items.push({ text: `монета в плюсе за ${a.coinMomentumDays} дн.` });
   if (a.regimeDays > 0) {
     items.push(
@@ -66,6 +69,7 @@ interface BotForm {
   /** The daily review re-picks the coins; when off, `symbols` is the fixed list. */
   autoSelect: boolean;
   autoSelectCount: AutoSelectCount;
+  autoSelectDisjoint: boolean;
   strengthWindow: 7 | 15 | 30;
   symbols: string[];
 }
@@ -77,6 +81,7 @@ const emptyForm: BotForm = {
   strategyId: "",
   autoSelect: true,
   autoSelectCount: 20,
+  autoSelectDisjoint: true,
   strengthWindow: 15,
   symbols: [],
 };
@@ -172,6 +177,7 @@ export default function BotsPage() {
       strategyId: bot.strategy_id ? String(bot.strategy_id) : "",
       autoSelect: Boolean(bot.auto_select),
       autoSelectCount: bot.auto_select_count === 10 ? 10 : 20,
+      autoSelectDisjoint: Boolean(bot.auto_select_disjoint),
       strengthWindow: storedWindow === 7 ? 7 : storedWindow === 30 ? 30 : 15,
       symbols: bot.symbols ?? [],
     });
@@ -187,7 +193,9 @@ export default function BotsPage() {
 
   async function submitBot(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!form.name.trim()) {
+    const selectedStrategy = form.strategyId ? strategies.find((s) => String(s.id) === form.strategyId) : undefined;
+    const botName = selectedStrategy?.name ?? form.name.trim();
+    if (!botName) {
       setFormError("Укажите название бота");
       return;
     }
@@ -203,13 +211,14 @@ export default function BotsPage() {
     setSaving(true);
     try {
       const payload = {
-        name: form.name.trim(),
+        name: botName,
         mode: form.mode,
         exchange_account_id: Number(form.exchangeAccountId),
         symbols: form.autoSelect ? [] : form.symbols,
         strategy_id: form.strategyId ? Number(form.strategyId) : null,
         auto_select: form.autoSelect,
         auto_select_count: form.autoSelectCount,
+        auto_select_disjoint: form.autoSelectDisjoint,
       };
       const saved = editing
         ? await api.updateBot(editing.id, payload)
@@ -549,9 +558,10 @@ export default function BotsPage() {
         <form id="bot-form" onSubmit={(event) => void submitBot(event)} className="space-y-4">
           <TextField
             label="Название бота"
-            placeholder="Например: BTC тренд"
-            value={form.name}
+            placeholder="Совпадает с выбранной стратегией"
+            value={form.strategyId ? (activeStrategies.find((s) => String(s.id) === form.strategyId)?.name ?? form.name) : form.name}
             onChange={(event) => setForm({ ...form, name: event.target.value })}
+            readOnly={Boolean(form.strategyId)}
           />
           <SelectField
             label="Режим"
@@ -624,6 +634,20 @@ export default function BotsPage() {
             </label>
             {form.autoSelect ? (
               <>
+                <label className="flex cursor-pointer items-start gap-3 rounded-xl border border-line bg-[#0b111b] px-3 py-2.5">
+                  <input
+                    type="checkbox"
+                    checked={form.autoSelectDisjoint}
+                    onChange={(event) => setForm({ ...form, autoSelectDisjoint: event.target.checked })}
+                    className="mt-0.5 h-4 w-4 accent-[#22c55e]"
+                  />
+                  <span className="min-w-0 flex-1">
+                    <span className="block text-xs font-semibold text-slate-100">Непересекающийся список</span>
+                    <span className="mt-0.5 block text-[11px] leading-relaxed text-muted">
+                      Не брать монеты, которые уже есть у других работающих ботов. Итоговые списки ботов не пересекаются.
+                    </span>
+                  </span>
+                </label>
                 <SelectField
                   label="Сколько монет держать"
                   value={String(form.autoSelectCount)}

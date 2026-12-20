@@ -21,6 +21,8 @@ import { approvedMessage, notify, tradeErrorMessage } from "./notify";
 import type { BotRow, Candle, Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 import { mergeConfig } from "./types";
 import { completedH4, evaluateAdaptiveEntry, evaluateEntry, manageAdaptive } from "./strategy";
+import { applyStyle, isAdaptiveEngine, loadCoinProfiles, normalizeCoinStyle, type CoinProfileRow } from "./profiles";
+import type { CoinStyle } from "./types";
 
 export interface CycleResult {
   bots: number;
@@ -77,6 +79,8 @@ interface OpenPositionRow {
   opened_at: string | null;
   bot_id: number | null;
   exchange_account_id: number;
+  /** Style template the position was opened with (profile / style bots). */
+  profile_style?: string | null;
   break_level?: number | null;
   break_below?: number | null;
   break_alerted?: number | null;
@@ -131,6 +135,7 @@ interface ManagedPosition {
   updated_at: string | null;
   opened_at: string | null;
   bot_id: number | null;
+  profile_style?: string | null;
   break_level?: number | null;
   break_below?: number | null;
   break_alerted?: number | null;
@@ -431,7 +436,7 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     (timeframe === DAILY_TIMEFRAME ? dailyList : fetchList).push({ exchange, symbol, timeframe, botId });
   };
   for (const plan of plans) {
-    const adaptive = plan.config.kind === "adaptive";
+    const adaptive = isAdaptiveEngine(plan.config);
     if (adaptive && !plan.symbols.includes(btc)) plan.contextSymbols = [btc];
     for (const symbol of [...plan.symbols, ...(plan.contextSymbols ?? [])]) {
       queue(plan.account.exchange, symbol, ENTRY_TIMEFRAME, plan.bot.id);
@@ -695,7 +700,7 @@ async function runBot(
   // coin of this bot is judged against it (relative strength, regime, 4h).
   // Daily bars are used as CLOSED days only: the newest daily candle is today's
   // and is still forming, so it is dropped.
-  const adaptive = config.kind === "adaptive";
+  const adaptive = isAdaptiveEngine(config);
   const btcCandles = adaptive ? market.get(marketKey(account.exchange, btcSymbol, ENTRY_TIMEFRAME)) : undefined;
   const btcTrend = btcCandles && btcCandles.length >= 120 ? higherTrend(aggregateCandles(btcCandles, TREND_TIMEFRAME)) : null;
   const closedDaily = (symbol: string): number[] | null => {
@@ -712,6 +717,11 @@ async function runBot(
   if (adaptive && !btcDailyCloses) {
     notes.push("Нет дневных данных BTC — относительная сила и режим рынка не проверяются");
   }
+  // Profile bot (B): one bot, per-coin style templates from the daily review.
+  // Style bot (C): one template from the strategy row for every coin.
+  const coinProfiles = config.kind === "profile" ? await loadCoinProfiles(env) : new Map<string, CoinProfileRow>();
+  const fixedStyle = config.kind === "style" ? normalizeCoinStyle(config.style) : null;
+  const fixedStyleConfig = fixedStyle ? applyStyle(config, fixedStyle) : null;
 
   for (const symbol of symbols) {
     result.scanned += 1;
@@ -724,16 +734,22 @@ async function runBot(
       }
       if (candles.length < 60) continue;
       const price = candles[candles.length - 1].close;
+      const profile = config.kind === "profile" ? coinProfiles.get(symbol) : undefined;
+      const profileStyle = normalizeCoinStyle(profile?.style);
 
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, break_level, break_below, break_alerted FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol, bot.id)
         .first<ManagedPosition>();
 
       if (position) {
+        // Exit config follows the style the position was opened with; a daily
+        // reclassification must not change the trail of an already open trade.
+        const positionStyle = normalizeCoinStyle(position.profile_style) ?? fixedStyle ?? profileStyle;
+        const exitConfig = positionStyle ? applyStyle(config, positionStyle) : config;
         // Only recently closed bars (and the forming one) may trigger an exit:
         // stale bars after a downtime must not sell at an old price.
         const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
@@ -742,11 +758,11 @@ async function runBot(
           // Exit check on every 1h close, ratchet on every completed 4h bar —
           // the paper's rule. The new level is persisted so the next cycle
           // starts from it (and the chart shows it).
-          if (await manageBreakout(env, bot, account, { ...position, symbol }, config, candles, window, dryRun)) {
+          if (await manageBreakout(env, bot, account, { ...position, symbol }, exitConfig, candles, window, dryRun)) {
             result.trades += 1;
             continue;
           }
-          const step = manageAdaptive(completedH4(candles, true), window, config, position, { lastBarForming: true, levelChangedAt: position.updated_at });
+          const step = manageAdaptive(completedH4(candles, true), window, exitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
 
           // Persist the highest price seen so far (used for trailing-from-peak).
           const newHighest = position.highest_price != null
@@ -836,41 +852,57 @@ async function runBot(
         continue;
       }
 
+      // A coin whose profile says "avoid" is not entered: the money waits for a
+      // coin that is not falling. An open position above was still managed.
+      if (config.kind === "profile" && profileStyle === "avoid") continue;
+      const entryConfig = fixedStyleConfig ?? (profileStyle ? applyStyle(config, profileStyle) : config);
+      const entryStyle: CoinStyle | null = fixedStyle ?? profileStyle;
       const evaluation = adaptive
-        ? evaluateAdaptiveEntry(symbol, candles, config, trendFor(symbol), {
+        ? evaluateAdaptiveEntry(symbol, candles, entryConfig, trendFor(symbol), {
             btcTrend,
             dailyCloses: closedDaily(symbol),
             btcDailyCloses,
             lastBarForming: true,
             now: Date.now(),
           })
-        : await evaluateEntry(symbol, candles, config, trendFor(symbol), env);
+        : await evaluateEntry(symbol, candles, entryConfig, trendFor(symbol), env);
       if (!evaluation.signal) continue;
       // Chase guard ("цена ушла"): the close is far above the local base —
       // the setup already ran away. Skip before the AI call to save budget;
       // when the price returns to the base the entry is allowed again.
-      if (isChasingEntry(candles, config.entry.maxChasePct)) {
-        const stretch = chaseStretch(candles);
-        await env.DB.prepare(
-          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status) VALUES (?, ?, ?, 'buy', ?, ?, ?, ?, ?, 'rejected')",
+      if (isChasingEntry(candles, entryConfig.entry.maxChasePct)) {
+        // One chase row per symbol per signal window: the engine runs every
+        // minute, and the raw insert used to log the same refusal every tick
+        // (18 rows for 3 real episodes). The latest row is enough for the log.
+        const recentChase = await env.DB.prepare(
+          "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND status = 'rejected' AND reason LIKE 'Пропущен: цена ушла%' AND created_at >= datetime('now', ?) LIMIT 1",
         )
-          .bind(
-            bot.id,
-            bot.strategy_id,
-            symbol,
-            evaluation.signal.entry,
-            evaluation.signal.stop_loss,
-            evaluation.signal.take_profit,
-            evaluation.signal.confidence,
-            `Пропущен: цена ушла от базы +${stretch.toFixed(1)}% (погоня за движением), жду возврата к уровню`.slice(0, 1000),
+          .bind(bot.id, symbol, `-${windowMinutes} minutes`)
+          .first<{ id: number }>();
+        if (!recentChase) {
+          const stretch = chaseStretch(candles);
+          await env.DB.prepare(
+            "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status) VALUES (?, ?, ?, 'buy', ?, ?, ?, ?, ?, 'rejected')",
           )
-          .run();
+            .bind(
+              bot.id,
+              bot.strategy_id,
+              symbol,
+              evaluation.signal.entry,
+              evaluation.signal.stop_loss,
+              evaluation.signal.take_profit,
+              evaluation.signal.confidence,
+              `Пропущен: цена ушла от базы +${stretch.toFixed(1)}% (погоня за движением), жду возврата к уровню`.slice(0, 1000),
+            )
+            .run();
+        }
         continue;
       }
       const sizeFactor = adaptive ? Number(evaluation.signal.size_factor ?? 1) : 1;
 
       const recent = await env.DB.prepare(
-        "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND created_at >= datetime('now', ?) LIMIT 1",
+        "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND created_at >= datetime('now', ?) " +
+          "AND NOT (status = 'rejected' AND reason LIKE 'Пропущен: цена ушла%') LIMIT 1",
       )
         .bind(bot.id, symbol, `-${windowMinutes} minutes`)
         .first<{ id: number }>();
@@ -889,7 +921,7 @@ async function runBot(
       const ai: AiVerdict =
         subrequestBudgetLeft() < 2
           ? { action: "hold", confidence: 0, reason: "ИИ пропущен: исчерпан лимит внешних запросов на этот цикл", available: false }
-          : await aiConfirmSignal(env, signal, config, lessons, {
+          : await aiConfirmSignal(env, signal, entryConfig, lessons, {
               market: buildMarketContext(candles, signal.features),
               track,
               higher_trend: trendFor(symbol)?.trend ?? null,
@@ -945,7 +977,7 @@ async function runBot(
 
       let tradeId: number | null = null;
       if (status === "approved" && enabled) {
-          const risk = await evaluateRisk(env, account, config, signal, dryRun, bot.id, sizeFactor, news?.risk ?? 0, riskContext);
+          const risk = await evaluateRisk(env, account, entryConfig, signal, dryRun, bot.id, sizeFactor, news?.risk ?? 0, riskContext);
         if (!risk.approved) {
           status = "rejected";
           rejection = risk.reason;
@@ -964,7 +996,7 @@ async function runBot(
           status = "signal_only";
         } else {
           try {
-            const buy = await executeBuy(env, bot, account, config, signal, risk.quoteAmount, dryRun, rowId, entryBreakout(candles, candles[candles.length - 1]?.ts ?? Date.now(), signal.entry, breakoutExitConfig(config)));
+            const buy = await executeBuy(env, bot, account, entryConfig, signal, risk.quoteAmount, dryRun, rowId, entryBreakout(candles, candles[candles.length - 1]?.ts ?? Date.now(), signal.entry, breakoutExitConfig(entryConfig)), entryStyle);
             if (buy.skipped) {
               status = "rejected";
               rejection = buy.reason || "Лимитная заявка (maker) не исполнилась";
@@ -1086,7 +1118,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, break_level, break_below, break_alerted
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -1142,7 +1174,11 @@ async function protectOpenPositions(
     // An AdaptiveTrend position is managed on 1h (its trailing stop ratchets
     // on completed 4h bars), so it always asks for 1h.
     const ownerConfig = position.bot_id ? botConfigs.get(position.bot_id) : undefined;
-    const ownerAdaptive = ownerConfig?.kind === "adaptive";
+    const ownerAdaptive = ownerConfig ? isAdaptiveEngine(ownerConfig) : false;
+    const ownerStyle =
+      normalizeCoinStyle(position.profile_style) ??
+      (ownerConfig?.kind === "style" ? normalizeCoinStyle(ownerConfig.style) : null);
+    const ownerExitConfig = ownerConfig && ownerStyle ? applyStyle(ownerConfig, ownerStyle) : ownerConfig;
     let timeframe = ownerAdaptive ? ENTRY_TIMEFRAME : "5m";
     let candles: Candle[] | undefined;
     if (!ownerAdaptive) {
@@ -1183,13 +1219,13 @@ async function protectOpenPositions(
 
     const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
     const window = freshExitWindow(candles, Number.isFinite(since) ? since - 60_000 : null, timeframeMs(timeframe));
-    if (ownerAdaptive && ownerConfig) {
+    if (ownerAdaptive && ownerConfig && ownerExitConfig) {
       const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
-      if (await manageBreakout(env, { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` }, account, position, ownerConfig, candles, window, dryRun)) {
+      if (await manageBreakout(env, { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` }, account, position, ownerExitConfig, candles, window, dryRun)) {
         result.trades += 1;
         continue;
       }
-      const step = manageAdaptive(completedH4(candles, true), window, ownerConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
+      const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
 
       // Persist the highest price seen so far (used for trailing-from-peak).
       const price = candles[candles.length - 1]?.close ?? position.avg_price;

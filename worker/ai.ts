@@ -1,3 +1,4 @@
+import { isAdaptiveEngine } from "./profiles";
 import { noteSubrequests } from "./exchanges";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import type { NewsDigest } from "./news";
@@ -148,7 +149,7 @@ export function cleanAiFlags(
     const name = String(raw).trim().toLowerCase().match(/^[a-z_]+/)?.[0] ?? "";
     if (!KNOWN_FLAGS.has(name) || flags.includes(name)) continue;
     let keep = true;
-    if (name === "volume_dry" && config.kind === "adaptive") {
+    if (name === "volume_dry" && isAdaptiveEngine(config)) {
       // AdaptiveTrend has no volume condition — don't veto on an unused indicator.
       keep = false;
     } else if (name === "news_risk") {
@@ -267,7 +268,7 @@ export async function aiConfirmSignal(
         "Нет такой причины — одобряй. Сомнение без конкретного флага — не причина для отказа.\n\n" +
         "КРАСНЫЕ ФЛАГИ (единственные допустимые причины для hold):\n" +
         RED_FLAGS.map((f, i) => `${i + 1}. ${f}`).join("\n") +
-        (config.kind === "adaptive" ? "\nДля этой стратегии (AdaptiveTrend) флаг volume_dry не применять." : "") +
+        (isAdaptiveEngine(config) ? "\nДля этой стратегии (AdaptiveTrend) флаг volume_dry не применять." : "") +
         "\n\nШКАЛА action:\n" +
         "• buy — флагов нет, либо есть слабый (один, не lesson/bad_rr), который перевешивается остальным. confidence = качество сетапа 0.5…0.85.\n" +
         "• hold — есть хотя бы один явный флаг из списка. confidence = насколько флаг серьёзен 0.5…0.85. В reason назови флаг и число, которое его подтверждает.\n" +

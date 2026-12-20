@@ -168,6 +168,8 @@ export interface StrategyConfig {
   symbols: string[];
   /** Only on kind = "adaptive" strategies (AdaptiveTrend and its copies). */
   kind?: string;
+  /** For kind = "style": trend | momentum | flat | avoid. */
+  style?: string;
   indicators: {
     ema: EmaConfig;
     rsi: RsiConfig;
@@ -239,6 +241,7 @@ export interface Bot {
   /** 1/true = the daily review re-picks the coins (see AutoSelectResult). */
   auto_select?: boolean | number;
   auto_select_count?: AutoSelectCount | number;
+  auto_select_disjoint?: boolean | number;
   auto_select_at?: string | null;
   auto_select_result?: AutoSelectResult | null;
   last_run?: string | null;
@@ -247,13 +250,14 @@ export interface Bot {
 }
 
 export interface CreateBotPayload {
-  name: string;
+  name?: string;
   mode: BotMode;
   exchange_account_id: number;
   symbols: string[];
   strategy_id?: number | null;
   auto_select?: boolean;
   auto_select_count?: AutoSelectCount;
+  auto_select_disjoint?: boolean;
 }
 
 /** Partial update: only the fields present are changed; strategy_id: null detaches the strategy. */
@@ -265,6 +269,7 @@ export interface UpdateBotPayload {
   strategy_id?: number | null;
   auto_select?: boolean;
   auto_select_count?: AutoSelectCount;
+  auto_select_disjoint?: boolean;
 }
 
 /** Result of creating/updating a bot: pairs the exchange does not list are dropped. */

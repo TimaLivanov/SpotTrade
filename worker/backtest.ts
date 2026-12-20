@@ -1,9 +1,10 @@
+import { applyStyle, isAdaptiveEngine } from "./profiles";
 import { evaluateEntry } from "./strategy";
 import { barsSince, manageClassic, protectiveLevels, type ExitDecision } from "./exits";
 import { completedH4, evaluateAdaptiveEntry, manageAdaptive } from "./strategy";
 import { breakoutExitConfig, breakoutStep, entryBreakout, isChasingEntry } from "./level_exit";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME } from "./timeframes";
-import { mergeConfig, type StrategyConfig } from "./types";
+import { mergeConfig, type CoinStyle, type StrategyConfig } from "./types";
 import type { Candle, Env } from "./types";
 
 /**
@@ -100,6 +101,8 @@ export interface BacktestOptions {
   btcCandles?: Candle[];
   /** Worker env: the optional technical-target calculation needs it. */
   env?: Env;
+  /** Profile bot (B): style of this coin, applied on top of the base config. */
+  profileStyle?: CoinStyle | null;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -164,8 +167,12 @@ export async function backtestSymbol(
   rawConfig: Partial<StrategyConfig> | StrategyConfig,
   options: BacktestOptions = {},
 ): Promise<BacktestReport> {
-  const config = mergeConfig(rawConfig);
-  const adaptive = config.kind === "adaptive";
+  let config = mergeConfig(rawConfig);
+  if (config.kind === "style" && config.style) config = applyStyle(config, config.style);
+  const profileStyle = config.kind === "profile" ? options.profileStyle ?? null : null;
+  if (config.kind === "profile" && profileStyle) config = applyStyle(config, profileStyle);
+  const skipEntries = config.kind === "profile" && profileStyle === "avoid";
+  const adaptive = isAdaptiveEngine(config);
   const startBalance = options.startBalance ?? 1000;
   const feePct = options.feePct ?? BACKTEST_FEE_PCT;
   const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
@@ -418,7 +425,7 @@ export async function backtestSymbol(
     //    retried until the next bar, same as the live engine's one-signal-per-bar rule.
     //    A wiped-out account stops trading: in reality there is nothing left to
     //    buy with, and letting equity go negative would only distort the curve.
-    if (!open && openCount < maxOpen && equity > startBalance * 0.05) {
+    if (!open && !skipEntries && openCount < maxOpen && equity > startBalance * 0.05) {
       let signal: { stop_loss: number | null; take_profit: number | null; trailing_stop?: number | null; size_factor?: number; confidence: number; reason: string } | null = null;
       if (adaptive) {
         const btc = btcWindow(bar.ts);

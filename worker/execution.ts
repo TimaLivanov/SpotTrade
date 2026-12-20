@@ -1,3 +1,4 @@
+import { isAdaptiveEngine } from "./profiles";
 import { logEvent } from "./db";
 import { fetchPrice, limitBuyBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
 import { protectiveLevels } from "./exits";
@@ -92,6 +93,8 @@ export async function executeBuy(
   signalId: number | null = null,
   /** Breakout mode (level_exit.ts): frozen support level + widened emergency stop. */
   breakout?: { level: number; emergencyStop: number } | null,
+  /** Style template used for a profile/style bot entry (stored on the position). */
+  profileStyle?: string | null,
 ): Promise<{ tradeId: number; price: number; amount: number; addedToPosition: boolean; skipped?: boolean; reason?: string }> {
   const symbol = signal.symbol;
   let price = signal.entry;
@@ -105,7 +108,7 @@ export async function executeBuy(
   // strategy's percentages right here. AdaptiveTrend now carries a fixed
   // backstop target as well (the partial exit at +1×ATR is not a target for
   // the runner that is left).
-  const adaptive = config.kind === "adaptive";
+  const adaptive = isAdaptiveEngine(config);
   const stopLoss = Number(signal.stop_loss);
   const takeProfit = Number(signal.take_profit);
   const stopOk = stopLoss > 0 && stopLoss < price;
@@ -229,9 +232,9 @@ export async function executeBuy(
           : null;
     const nextTrail = trailing !== null ? (prevTrail > 0 ? Math.max(prevTrail, trailing) : trailing) : existing.trailing_stop;
     await env.DB.prepare(
-      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, break_level = COALESCE(break_level, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = COALESCE(profile_style, ?), break_level = COALESCE(break_level, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, breakout?.level ?? null, existing.id)
+      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, profileStyle ?? null, breakout?.level ?? null, existing.id)
       .run();
   } else if (existing) {
     // Reopening a CLOSED row: partial-exit state belongs to the previous trade.
@@ -240,15 +243,15 @@ export async function executeBuy(
     // was closed seconds later at 0 PnL. highest_price is stale for the same
     // reason and would distort the trailing-from-peak level.
     await env.DB.prepare(
-      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId, breakout?.level ?? null, existing.id)
+      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, existing.id)
       .run();
   } else {
     await env.DB.prepare(
-      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, entry_trade_id, partial_exit_done, highest_price, break_level, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 'open')",
+      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, profile_style, entry_trade_id, partial_exit_done, highest_price, break_level, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 'open')",
     )
-      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryTradeId, breakout?.level ?? null)
+      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null)
       .run();
   }
 

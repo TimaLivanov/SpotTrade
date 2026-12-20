@@ -21,6 +21,7 @@ import { relativeStrength } from "./indicators";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs } from "./timeframes";
 import { BENCHMARK, liquidCoins } from "./autoselect";
 import { mergeConfig, type Candle, type Env } from "./types";
+import { isAdaptiveEngine } from "./profiles";
 
 export const PULSE_WINDOWS = [7, 15, 30] as const;
 export type PulseWindow = (typeof PULSE_WINDOWS)[number];
@@ -115,7 +116,7 @@ async function regimeParams(env: Env): Promise<{ days: number; bullPct: number; 
     ).all<{ params: string }>();
     for (const row of rows.results ?? []) {
       const cfg = mergeConfig(row.params);
-      if (cfg.kind !== "adaptive") continue;
+      if (!isAdaptiveEngine(cfg)) continue;
       const p = cfg.indicators.adaptive;
       if (p.regimeDays > 0) {
         return {
