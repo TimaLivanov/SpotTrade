@@ -81,6 +81,7 @@ import {
 } from "./improvements";
 import { parseSignal } from "./signal_parser";
 import { isTradableBase } from "./universe";
+import { newsSnapshot, refreshNewsIfDue } from "./news";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -542,6 +543,31 @@ export default {
       // --- All other paths require authentication ---
       if (!isAuthorized(request, env)) {
         return error("Unauthorized", 401);
+      }
+
+      // Cached news digest (free RSS + one batched AI summary per hour).
+      if (path === "/api/v1/news" && method === "GET") {
+        const { state, digest } = await newsSnapshot(env);
+        return json({
+          fetched_at: state.fetched_at,
+          attempted_at: state.attempted_at,
+          last_error: state.last_error ?? null,
+          analysis_error: state.analysis_error ?? null,
+          analysis: state.analysis,
+          digest,
+          items: state.items.slice(0, 25),
+        });
+      }
+      if (path === "/api/v1/news/refresh" && method === "POST") {
+        const state = await refreshNewsIfDue(env, Date.now(), true);
+        return json({
+          ok: true,
+          fetched_at: state.fetched_at,
+          last_error: state.last_error ?? null,
+          analysis_error: state.analysis_error ?? null,
+          analysis: state.analysis,
+          items: state.items.length,
+        });
       }
 
       // Whitelisted parameters the UI may edit by hand (and the AI may propose).
@@ -2371,14 +2397,18 @@ export default {
  * the bot autonomous. Without it the engine ran only when someone pressed
  * "Проверить сейчас" in the UI, so no signals and no trades appeared.
  *
- * One invocation does one job:
- *   • the first tick of a new day after 00:05 UTC reviews every auto_select
- *     bot's coin list (`runAutoSelectAll`) and does NOT run the market cycle —
- *     a cold daily review costs ~40 requests, so mixing it with the cycle
- *     would blow the 50-subrequest budget and leave the bots half-blind;
- *   • every other tick runs the engine. Entries themselves are gated inside
- *     the strategy to the 4h close (+15 min grace), so a minute-step cron is
- *     correct: the 1h candle cache is good for 4 minutes.
+ * One invocation does both jobs, in this order:
+ *   • the market cycle runs on EVERY tick, so open positions' stops/targets
+ *     are never skipped — including 00:05 UTC when the daily coin review is
+ *     due;
+ *   • after the cycle, the daily auto-select review runs on the remaining
+ *     subrequest budget (cold daily candles are cached as they are fetched,
+ *     so a review that runs out of budget resumes on the next minute without
+ *     blocking the cycle again);
+ *   • the automatic strategy review runs last, only when budget remains.
+ * Entries themselves are gated inside the strategy to the 4h close (+15 min
+ * grace), so a minute-step cron is correct: the 1h candle cache is good for
+ * 4 minutes.
  *
  * A cycle that outlives a minute must not overlap the next tick (two cycles
  * on the same setup could buy twice), hence the lock row in settings. A killed
@@ -2389,10 +2419,16 @@ async function scheduledTick(env: Env): Promise<void> {
   const now = Date.now();
   if (!(await acquireCycleLock(env, now))) return;
   try {
+    const result = await runCycle(env);
+    // Per-bot and per-symbol reasons are already in `bots.last_error` and the
+    // event log; a copy per minute would only push real events out of the
+    // 100-row `events` window.
+    void result;
     if (await autoselectDue(env, now)) {
       const outcome = await runAutoSelectAll(env);
       // `pending` bots did not fit the budget; the day is marked done only
-      // when every one of them got its review.
+      // when every one of them got its review. Fetched daily candles stay in
+      // candle_cache, so the next tick picks up where this one stopped.
       if (outcome.pending === 0) await setSetting(env.DB, "autoselect_day", utcDay(now));
       await logEvent(
         env,
@@ -2401,13 +2437,17 @@ async function scheduledTick(env: Env): Promise<void> {
           `пропущено ${outcome.skipped}${outcome.pending ? `, ждут бюджета ${outcome.pending}` : ""}`,
         null,
       );
-      return;
     }
-    const result = await runCycle(env);
-    // Per-bot and per-symbol reasons are already in `bots.last_error` and the
-    // event log; a copy per minute would only push real events out of the
-    // 100-row `events` window.
-    void result;
+    // Cached news: feed refresh + batched AI summary happen at most once per
+    // 15/60 minutes, read from D1 by all bots without extra requests.
+    if (subrequestBudgetLeft() >= 8) {
+      try {
+        await refreshNewsIfDue(env, now);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        await logEvent(env, "warning", `Новостной фон не обновлён: ${message}`.slice(0, 500), null);
+      }
+    }
     // Automatic strategy review: checks its own 10-closed/3-losing/24h gates
     // and only calls the AI when a bot is actually due. It runs in the same
     // invocation as the cycle, so leave enough of the 50-request budget for

@@ -46,6 +46,12 @@ const DEFAULT_WINDOW_DAYS = 15;
 const DAILY_LIMIT = 90;
 /** Requests a cold review may need: pairs list + tickers + BTC + the whole pool. */
 export const REVIEW_BUDGET = POOL_CAP + 4;
+/**
+ * Minimum budget a review needs to start. Daily candles are cached as they
+ * are fetched, so a review can span several ticks when the cycle has already
+ * spent most of this invocation's 50 requests — it resumes from cache.
+ */
+export const AUTO_SELECT_MIN_BUDGET = 6;
 
 export interface AutoSelectChange {
   symbol: string;
@@ -150,8 +156,8 @@ export async function autoSelectCoins(
   const current = parseSymbols(bot.symbols);
   const paused = allSourcesPaused();
   if (paused) return { skipped: `источники данных на паузе (${paused})` };
-  if (subrequestBudgetLeft() < REVIEW_BUDGET) {
-    return { skipped: `мало запросов в этом цикле (${subrequestBudgetLeft()} из ${REVIEW_BUDGET})` };
+  if (subrequestBudgetLeft() < AUTO_SELECT_MIN_BUDGET) {
+    return { skipped: `мало запросов в этом цикле (${subrequestBudgetLeft()} из ${AUTO_SELECT_MIN_BUDGET})` };
   }
 
   const { pairs, tickers } = await liquidCoins(account.exchange);
@@ -348,7 +354,7 @@ export async function runAutoSelectAll(env: Env): Promise<{ bots: number; change
   for (const row of results) {
     if (row.auto_select_at && row.auto_select_at.slice(0, 10) === today) continue;
     out.bots += 1;
-    if (subrequestBudgetLeft() < REVIEW_BUDGET) {
+    if (subrequestBudgetLeft() < AUTO_SELECT_MIN_BUDGET) {
       out.pending += 1;
       continue;
     }

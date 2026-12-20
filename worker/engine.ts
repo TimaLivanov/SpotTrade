@@ -1,5 +1,6 @@
 import { aiConfirmSignal, buildMarketContext, type AiTrackRecord, type AiVerdict } from "./ai";
 import { activeLessonTexts } from "./lessons";
+import { getNewsDigest } from "./news";
 import { getTradingMode, logEvent, tradingEnabled } from "./db";
 import {
   allSourcesPaused,
@@ -658,6 +659,9 @@ async function runBot(
 
   // Per-bot context the AI needs to judge a setup, resolved once per cycle.
   const track = await aiTrackRecord(env, bot.id);
+  // Cached news digest: one D1 read per bot per cycle, zero external requests;
+  // null until the first feed refresh + summary has succeeded.
+  const news = await getNewsDigest(env).catch(() => null);
   const { results: openRows } = await env.DB.prepare(
     "SELECT symbol, avg_price FROM positions WHERE bot_id = ? AND status = 'open' AND amount > 0",
   )
@@ -881,6 +885,7 @@ async function runBot(
               track,
               higher_trend: trendFor(symbol)?.trend ?? null,
               open_positions: openPositions.filter((p) => p.symbol !== symbol),
+              news,
             });
       verdict = { action: ai.action, confidence: ai.confidence, reason: ai.reason };
       // ai.confirm off = «ИИ + сигналы»: the verdict is recorded and blended

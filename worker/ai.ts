@@ -1,5 +1,6 @@
 import { noteSubrequests } from "./exchanges";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
+import type { NewsDigest } from "./news";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
 
@@ -111,6 +112,8 @@ export interface SignalContext {
   higher_trend?: "up" | "down" | "flat" | null;
   /** Open positions of this bot right now (symbol + unrealised %). */
   open_positions?: Array<{ symbol: string; pnl_pct: number | null }>;
+  /** Cached news digest (headline-level analysis, not a price forecast). */
+  news?: NewsDigest | null;
 }
 
 const RED_FLAGS = [
@@ -120,10 +123,11 @@ const RED_FLAGS = [
   "exhaustion — RSI > 72 или цена у верхней полосы Боллинджера после резкого роста: покупка на пике",
   "volume_dry — объём ниже среднего при росте цены: движение без участия покупателей",
   "bad_rr — стоп дальше тейка (награда/риск < 1) или стоп внутри шума (< 0.5 ATR)",
+  "news_risk — в переданном новостном фоне есть явное негативное событие по этой монете или рынку (не использовать без такого события)",
   "lesson — сетап нарушает урок из списка",
 ] as const;
 
-const KNOWN_FLAGS = new Set(["chasing", "falling_knife", "no_trend", "exhaustion", "volume_dry", "bad_rr", "lesson"]);
+const KNOWN_FLAGS = new Set(["chasing", "falling_knife", "no_trend", "exhaustion", "volume_dry", "bad_rr", "news_risk", "lesson"]);
 
 /**
  * Verify model-provided red flags against the numbers the model was given.
@@ -136,6 +140,7 @@ export function cleanAiFlags(
   signal: TradeSignal,
   config: StrategyConfig,
   market: MarketContext | null,
+  news: NewsDigest | null = null,
 ): { flags: string[]; removed: string[] } {
   const flags: string[] = [];
   const removed: string[] = [];
@@ -146,6 +151,13 @@ export function cleanAiFlags(
     if (name === "volume_dry" && config.kind === "adaptive") {
       // AdaptiveTrend has no volume condition — don't veto on an unused indicator.
       keep = false;
+    } else if (name === "news_risk") {
+      // The flag is only valid when the cached digest really carries a
+      // negative/high-impact headline; otherwise the model invented it.
+      const relevant = Boolean(
+        news && (news.risk >= 0.5 || news.events.some((e) => e.impact === "high" || e.direction === "bearish")),
+      );
+      if (!relevant) keep = false;
     } else if (name === "chasing" && market) {
       const emaDist = market.ema_distance_pct;
       const nearHigh = market.range_position !== null && market.range_position >= 0.95;
@@ -227,6 +239,24 @@ export async function aiConfirmSignal(
     ? `\n\nУЖЕ ОТКРЫТО у этого бота: ${context.open_positions.map((p) => `${p.symbol} ${p.pnl_pct != null ? (p.pnl_pct >= 0 ? "+" : "") + p.pnl_pct.toFixed(1) + " %" : ""}`).join(", ")}. Дублировать символ или докупать в минусовую позицию — флаг.`
     : "";
 
+  const newsBlock = context?.news
+    ? "\n\nНОВОСТНОЙ ФОН (кэш заголовков, не прогноз; время UTC):\n" +
+      `Тон рынка: ${context.news.sentiment}, риск ${context.news.risk.toFixed(2)}/1.00.${context.news.summary ? ` ${context.news.summary}` : ""}` +
+      (context.news.events.length
+        ? "\nСобытия:\n" +
+          context.news.events
+            .slice(0, 3)
+            .map(
+              (e) =>
+                `- [${e.impact}/${e.direction}] ${e.title.slice(0, 140)} (${e.source}, ` +
+                `${new Date(e.published_at).toISOString().slice(0, 16).replace("T", " ")} UTC; ${e.assets.join(",") || "MARKET"})`,
+            )
+            .join("\n")
+        : "") +
+      "\nИспользуй фон только как дополнительный риск: флаг news_risk допустим лишь при явном негативном событии из списка, " +
+      "относящемся к этой монете или ко всему рынку. Подробности не выдумывай."
+    : "";
+
   const messages: Message[] = [
     {
       role: "system",
@@ -244,7 +274,7 @@ export async function aiConfirmSignal(
         "Правила: опирайся на числа из контекста, не выдумывай. reason — одно-два предложения на русском с конкретными числами. " +
         "Уверенность не выше 0.85. Верни СТРОГО один JSON-объект без текста до и после, без переносов строк внутри значений:\n" +
         '{"action":"buy"|"hold"|"sell","confidence":0.0-0.85,"quality":0.0-1.0,"flags":["имя_флага"],"reason":"…"}' +
-        lessonBlock + trackBlock + higherBlock + positionsBlock,
+        lessonBlock + trackBlock + higherBlock + positionsBlock + newsBlock,
     },
     { role: "user", content: JSON.stringify({ setup: features, market: context?.market ?? null }) },
   ];
@@ -266,7 +296,7 @@ export async function aiConfirmSignal(
     let reason = String(parsed.reason || "").slice(0, 400);
     let confidence = Math.max(0, Math.min(Number(parsed.confidence) || 0, 0.85));
     const rawFlags = Array.isArray(parsed.flags) ? parsed.flags.map(String).slice(0, 6) : [];
-    const { flags, removed } = cleanAiFlags(rawFlags, signal, config, context?.market ?? null);
+    const { flags, removed } = cleanAiFlags(rawFlags, signal, config, context?.market ?? null, context?.news ?? null);
     const quality = Number.isFinite(Number(parsed.quality)) ? Math.max(0, Math.min(1, Number(parsed.quality))) : undefined;
     // The model wanted hold solely because of flags the numbers contradict:
     // approve the setup instead of recording a phantom veto.
