@@ -1,5 +1,5 @@
 import { getTradingMode, logEvent } from "./db";
-import { executeSell, resolveEntryTrade } from "./execution";
+import { DRY_RUN_FEE_PCT, DRY_RUN_SLIPPAGE_PCT, executeSell, resolveEntryTrade } from "./execution";
 import {
   cachedCandles,
   fetchBalance,
@@ -78,6 +78,15 @@ export async function executeManualTrade(
     let orderId = `dry-${crypto.randomUUID().slice(0, 8)}`;
     let status = "filled";
 
+    if (dryRun) {
+      // Same demo cost model as the bots: taker slippage on market orders and
+      // 0.1 % commission on every side. Without this manual demo trades looked
+      // fee-free and distorted the account statistics.
+      if (!useLimit) price = price * (1 + DRY_RUN_SLIPPAGE_PCT / 100);
+      amount = quoteAmount / price;
+      fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
+    }
+
     // Manual buys are protected too: without a stop/target we derive them from
     // the default strategy (ATR when candles are available, otherwise %).
     const levels = await manualProtectiveLevels(env, account, symbol, price, input);
@@ -96,7 +105,7 @@ export async function executeManualTrade(
       price = order.price || price;
       amount = order.amount || amount;
       cost = order.cost || quoteAmount;
-      fee = order.fee || 0;
+      fee = order.fee || quoteAmount * (DRY_RUN_FEE_PCT / 100);
       orderId = order.id;
       if (useLimit && order.status && !["filled", "closed"].includes(order.status)) {
         status = "pending";
@@ -232,11 +241,15 @@ export async function executeManualTrade(
     const order = await marketSellBase(account, env, symbol, amount);
     price = order.price || price;
     amount = order.amount || amount;
-    fee = order.fee || 0;
+    fee = order.fee || amount * price * (DRY_RUN_FEE_PCT / 100);
     orderId = order.id;
+  } else {
+    price = price * (1 - DRY_RUN_SLIPPAGE_PCT / 100);
+    fee = amount * price * (DRY_RUN_FEE_PCT / 100);
   }
   const entry = await resolveEntryTrade(env, account.id, symbol, position.id, null);
-  const entryFee = entry?.fee ?? 0;
+  const entryShare = entry ? Math.min(1, amount / Math.max(entry.amount, amount)) : 1;
+  const entryFee = (entry?.fee ?? 0) * entryShare;
   const grossPnl = (price - position.avg_price) * amount;
   const pnl = grossPnl - fee;
   const netPnl = pnl - entryFee;
@@ -279,8 +292,8 @@ export async function executeManualTrade(
 
   await logEvent(
     env,
-    pnl >= 0 ? "info" : "warning",
-    `MANUAL SELL ${symbol} ${amount.toFixed(6)} @ ${price} PnL ${pnl.toFixed(2)} (${dryRun ? "dry" : "live"})`,
+    netPnl >= 0 ? "info" : "warning",
+    `MANUAL SELL ${symbol} ${amount.toFixed(6)} @ ${price} PnL ${netPnl.toFixed(2)} (${dryRun ? "dry" : "live"})`,
   );
   await notify(
     env,

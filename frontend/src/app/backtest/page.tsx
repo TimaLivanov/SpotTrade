@@ -570,7 +570,7 @@ export default function BacktestPage() {
               <Card>
                 <CardHeader
                   title={`${result.label} · ${result.days} дней · ${result.symbols.length} монет`}
-                  description={`Депозит ${formatUsd(result.balance)}${result.symbols.length > 4 ? " (разделён между монетами)" : ""} · комиссия ${result.fee_pct} % за сторону · ${result.use4h ? "с фильтром 4h" : "без фильтра 4h"}`}
+                  description={`Депозит ${formatUsd(result.balance)}${result.symbols.length > 4 ? " (разделён между монетами)" : ""} · комиссия ${result.fee_pct} % + проскальзывание ${result.slippage_pct ?? 0.05} % за сторону · ${result.use4h ? "с фильтром 4h" : "без фильтра 4h"}`}
                   icon={<BarChart3 size={16} />}
                   action={
                     <Badge tone={stats.net_pnl >= 0 ? "success" : "danger"}>
@@ -593,11 +593,14 @@ export default function BacktestPage() {
 
               {result.equity_curve.length > 1 ? <EquityChart points={result.equity_curve} start={result.balance} /> : null}
 
-              {result.missing.length || result.short.length || loadFailed.length ? (
+              {result.missing.length || result.short.length || loadFailed.length || result.skipped?.length ? (
                 <Notice tone="warning">
                   {loadFailed.length ? `Не удалось загрузить историю: ${loadFailed.join(", ")} — эти монеты не участвовали. ` : ""}
                   {result.missing.length ? `Нет истории: ${result.missing.join(", ")}. ` : ""}
-                  {result.short.length ? `Мало истории: ${result.short.join(", ")}.` : ""}
+                  {result.short.length ? `Мало истории: ${result.short.join(", ")}. ` : ""}
+                  {result.skipped?.length
+                    ? `Пропущены: ${result.skipped.map((item) => `${item.symbol} (${item.reason})`).join("; ")}.`
+                    : ""}
                 </Notice>
               ) : null}
 

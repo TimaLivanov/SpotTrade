@@ -54,6 +54,7 @@ import {
 import { analyzeTrade, getTradeReview } from "./review";
 import { autoSelectCoins, runAutoSelectAll, runAutoSelectForBot } from "./autoselect";
 import { closePositionManually, executeManualTrade, type ManualTradeInput } from "./manual";
+import { DRY_RUN_FEE_PCT, DRY_RUN_MAKER_FILL_PCT, DRY_RUN_SLIPPAGE_PCT } from "./execution";
 import { NOTIFY_KINDS, NOTIFY_LABELS, notifySettings, setNotifySetting, type NotifyKind } from "./notify";
 import {
   OPTIMIZE_DEFAULTS,
@@ -99,6 +100,20 @@ function deepMergeConfig(a: unknown, b: unknown): Record<string, unknown> {
     out[key] = deepMergeConfig((a as any)?.[key], (b as any)[key]);
   }
   return out;
+}
+
+function dbUtcMs(value: unknown): number | null {
+  if (typeof value !== "string" || !value) return null;
+  const text = value.trim();
+  // D1 CURRENT_TIMESTAMP is UTC without a timezone marker ("YYYY-MM-DD HH:MM:SS").
+  const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(text) ? text : `${text.replace(" ", "T")}Z`;
+  const ms = Date.parse(iso);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function round2(value: number, digits = 2): number {
+  const factor = 10 ** digits;
+  return Math.round(value * factor) / factor;
 }
 
 function error(message: string, status = 400): Response {
@@ -368,7 +383,7 @@ export default {
         const bots = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running FROM bots").first<any>();
         const positions = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open' AND amount > 0").first<any>();
         const trades = await env.DB.prepare(
-          "SELECT COUNT(*) AS total, SUM(CASE WHEN COALESCE(net_pnl, pnl) > 0 THEN 1 ELSE 0 END) AS wins, SUM(COALESCE(net_pnl, pnl, 0)) AS pnl FROM trades WHERE status!='open' AND COALESCE(net_pnl, pnl) IS NOT NULL AND id > ?",
+          "SELECT COUNT(*) AS total, SUM(CASE WHEN COALESCE(net_pnl, pnl) > 0 THEN 1 ELSE 0 END) AS wins, SUM(COALESCE(net_pnl, pnl, 0)) AS pnl, SUM(COALESCE(fee, 0) + COALESCE(entry_fee, 0)) AS fees FROM trades WHERE status!='open' AND COALESCE(net_pnl, pnl) IS NOT NULL AND id > ?",
         ).bind(resetTradeId).first<any>();
         const recentTrades = await env.DB.prepare("SELECT * FROM trades ORDER BY created_at DESC LIMIT 10").all<any>();
         const openPositions = await env.DB.prepare("SELECT * FROM positions WHERE status='open' AND amount > 0 ORDER BY id").all<any>();
@@ -388,7 +403,7 @@ export default {
         const losing = coins.filter(c => Number(c.net_pnl) < 0);
         const profitableTotal = profitable.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
         const losingTotal = losing.reduce((sum,c) => sum + Number(c.net_pnl||0), 0);
-        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0) }, signals: Number(signalCount?.total || 0), recent_trades: recentTrades.results || [], recent_signals: recentSignals.results || [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0), pnl_reset: { trade_id: resetTradeId, at: resetAtRow?.value || "" } });
+        return json({ trading_enabled: mode !== "disabled", dry_run: mode === "dry_run", bots: { total: Number(bots?.total || 0), running: Number(bots?.running || 0) }, positions: Number(positions?.total || 0), trades: { total: Number(trades?.total || 0), wins: Number(trades?.wins || 0), pnl: Number(trades?.pnl || 0), fees: Number(trades?.fees || 0) }, signals: Number(signalCount?.total || 0), recent_trades: recentTrades.results || [], recent_signals: recentSignals.results || [], open_positions: openPositions.results || [], top_profitable: profitable, top_losing: losing, profitable_total: profitableTotal, losing_total: losingTotal, trades_total: Number(trades?.total || 0), trades_wins: Number(trades?.wins || 0), pnl_reset: { trade_id: resetTradeId, at: resetAtRow?.value || "" } });
       }
       if (path === "/api/v1/stats/coins" && method === "GET") {
         // `since_reset` is on by default; the UI sends 0 to include everything.
@@ -413,15 +428,16 @@ export default {
                   COUNT(*) AS trades,
                   SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) > 0 THEN 1 ELSE 0 END) AS wins,
                   SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) < 0 THEN 1 ELSE 0 END) AS losses,
-                  SUM(COALESCE(t.pnl, 0)) AS gross_pnl,
-                  SUM(COALESCE(t.fee, 0)) AS fees,
+                  SUM(COALESCE(t.net_pnl, t.pnl, 0) + COALESCE(t.fee, 0) + COALESCE(t.entry_fee, e.fee, 0)) AS gross_pnl,
+                  SUM(COALESCE(t.fee, 0) + COALESCE(t.entry_fee, e.fee, 0)) AS fees,
                   SUM(COALESCE(t.net_pnl, t.pnl, 0)) AS net_pnl,
-                  SUM(COALESCE(t.cost, t.price * t.amount, 0)) AS volume,
-                  AVG(CASE WHEN COALESCE(t.cost, 0) > 0 THEN (COALESCE(t.net_pnl, t.pnl, 0) / t.cost) * 100 END) AS avg_pnl_pct,
+                  SUM(COALESCE(e.cost, t.cost, t.price * t.amount, 0)) AS volume,
+                  AVG(CASE WHEN COALESCE(e.cost, t.cost, 0) > 0 THEN (COALESCE(t.net_pnl, t.pnl, 0) / COALESCE(e.cost, t.cost)) * 100 END) AS avg_pnl_pct,
                   MAX(COALESCE(t.net_pnl, t.pnl, 0)) AS best,
                   MIN(COALESCE(t.net_pnl, t.pnl, 0)) AS worst,
                   MAX(COALESCE(t.closed_at, t.created_at)) AS last_trade_at
              FROM trades t
+             LEFT JOIN trades e ON e.id = t.entry_trade_id
             WHERE ${clauses.join(" AND ")}
             GROUP BY t.symbol
             ORDER BY net_pnl DESC
@@ -464,6 +480,195 @@ export default {
           coins,
           top_profitable: topProfitable,
           top_losing: topLosing,
+        });
+      }
+      if (path === "/api/v1/stats/performance" && method === "GET") {
+        // Honest demo scorecard: closed round-trips, net of recorded fees and
+        // slippage baked into fill prices. Used as the gate before raising risk
+        // or switching to live, instead of guessing from a few lucky trades.
+        const sinceReset = url.searchParams.get("since_reset") !== "0";
+        const modeParam = url.searchParams.get("mode");
+        const mode = modeParam === "demo" || modeParam === "live" ? modeParam : "all";
+        const resetRow = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
+          .bind("reset_trade_id")
+          .first<{ value: string }>();
+        const resetTradeId = Number(resetRow?.value || 0) || 0;
+
+        const clauses = ["t.status != 'open'", "t.side = 'sell'", "COALESCE(t.net_pnl, t.pnl) IS NOT NULL"];
+        const binds: any[] = [];
+        if (sinceReset) {
+          clauses.push("t.id > ?");
+          binds.push(resetTradeId);
+        }
+        if (mode !== "all") {
+          clauses.push("t.mode = ?");
+          binds.push(mode === "demo" ? "dry" : "live");
+        }
+        const { results: rows } = await env.DB.prepare(
+          `SELECT t.id, t.symbol, t.mode, t.created_at, t.closed_at,
+                  COALESCE(t.net_pnl, t.pnl, 0) AS net,
+                  COALESCE(t.fee, 0) AS sell_fee,
+                  COALESCE(t.entry_fee, e.fee, 0) AS entry_fee,
+                  COALESCE(e.cost, t.cost, 0) AS buy_cost,
+                  e.created_at AS opened_at
+             FROM trades t
+             LEFT JOIN trades e ON e.id = t.entry_trade_id
+            WHERE ${clauses.join(" AND ")}
+            ORDER BY t.id`,
+        )
+          .bind(...binds)
+          .all<any>();
+
+        const trades = rows || [];
+        let net = 0;
+        let fees = 0;
+        let gross = 0;
+        let winSum = 0;
+        let lossSum = 0;
+        let wins = 0;
+        let losses = 0;
+        let pctSum = 0;
+        let pctCount = 0;
+        let durationSum = 0;
+        let durationCount = 0;
+        let volume = 0;
+        for (const row of trades) {
+          const n = Number(row.net) || 0;
+          const fee = (Number(row.sell_fee) || 0) + (Number(row.entry_fee) || 0);
+          const buyCost = Number(row.buy_cost) || 0;
+          net += n;
+          fees += fee;
+          gross += n + fee;
+          volume += buyCost;
+          if (n > 0) {
+            wins += 1;
+            winSum += n;
+          } else if (n < 0) {
+            losses += 1;
+            lossSum += Math.abs(n);
+          }
+          if (buyCost > 0) {
+            pctSum += (n / buyCost) * 100;
+            pctCount += 1;
+          }
+          const openedAt = dbUtcMs(row.opened_at);
+          const closedAt = dbUtcMs(row.closed_at || row.created_at);
+          if (openedAt !== null && closedAt !== null && closedAt > openedAt) {
+            durationSum += (closedAt - openedAt) / 3_600_000;
+            durationCount += 1;
+          }
+        }
+
+        // Drawdown over the closed-trade equity curve. Demo accounts start at
+        // the configured dry-run deposit; live uses the same notional baseline
+        // only for a relative percentage, so the absolute USDT stays primary.
+        let dryRunBalance = 1000;
+        const stratRow = await env.DB.prepare(
+          "SELECT s.params FROM bots b JOIN strategies s ON s.id = b.strategy_id ORDER BY b.id LIMIT 1",
+        ).first<{ params: string }>();
+        if (stratRow?.params) {
+          try {
+            const parsed = JSON.parse(stratRow.params) as { risk?: { dryRunBalance?: number } };
+            const configured = Number(parsed.risk?.dryRunBalance);
+            if (configured > 0) dryRunBalance = configured;
+          } catch {
+            // keep default
+          }
+        }
+        const startEquity = mode === "live" ? dryRunBalance : dryRunBalance;
+        let equity = startEquity;
+        let peak = startEquity;
+        let maxDrawdownPct = 0;
+        let maxDrawdownUsdt = 0;
+        for (const row of trades) {
+          equity += Number(row.net) || 0;
+          if (equity > peak) peak = equity;
+          const ddUsdt = Math.max(0, peak - equity);
+          const ddPct = peak > 0 ? (ddUsdt / peak) * 100 : 0;
+          if (ddUsdt > maxDrawdownUsdt) maxDrawdownUsdt = ddUsdt;
+          if (ddPct > maxDrawdownPct) maxDrawdownPct = ddPct;
+        }
+
+        // Time-weighted average invested capital across closed round-trips.
+        const events: Array<{ t: number; delta: number }> = [];
+        for (const row of trades) {
+          const openedAt = dbUtcMs(row.opened_at);
+          const closedAt = dbUtcMs(row.closed_at || row.created_at);
+          const cost = Number(row.buy_cost) || 0;
+          if (openedAt === null || closedAt === null || closedAt <= openedAt || cost <= 0) continue;
+          events.push({ t: openedAt, delta: cost });
+          events.push({ t: closedAt, delta: -cost });
+        }
+        events.sort((a, b) => a.t - b.t);
+        let avgExposure = 0;
+        let maxExposure = 0;
+        if (events.length) {
+          const spanStart = events[0].t;
+          const spanEnd = events[events.length - 1].t;
+          let exposure = 0;
+          let area = 0;
+          let prev = spanStart;
+          let i = 0;
+          while (i < events.length) {
+            const t = events[i].t;
+            area += exposure * (t - prev);
+            let delta = 0;
+            while (i < events.length && events[i].t === t) {
+              delta += events[i].delta;
+              i += 1;
+            }
+            exposure += delta;
+            if (exposure > maxExposure) maxExposure = exposure;
+            prev = t;
+          }
+          if (spanEnd > spanStart) avgExposure = area / (spanEnd - spanStart);
+        }
+
+        const minTrades = 20;
+        const targetTrades = 30;
+        const pfTarget = 1.3;
+        const profitFactor = lossSum > 0 ? winSum / lossSum : null;
+        const count = trades.length;
+        const status = count < minTrades ? "collecting" : count < targetTrades ? "minimum" : "enough";
+        const passed = count >= targetTrades && net > 0 && profitFactor !== null && profitFactor >= pfTarget;
+
+        return json({
+          mode,
+          since_reset: sinceReset,
+          reset_trade_id: resetTradeId,
+          trades: count,
+          wins,
+          losses,
+          win_rate: count ? round2((wins / count) * 100, 1) : 0,
+          gross_pnl: round2(gross),
+          fees: round2(fees),
+          net_pnl: round2(net),
+          profit_factor: profitFactor === null ? null : round2(profitFactor),
+          avg_win: wins ? round2(winSum / wins) : 0,
+          avg_loss: losses ? round2(lossSum / losses) : 0,
+          expectancy: count ? round2(net / count) : 0,
+          avg_trade_pct: pctCount ? round2(pctSum / pctCount) : null,
+          avg_duration_hours: durationCount ? round2(durationSum / durationCount, 1) : null,
+          max_drawdown_pct: round2(maxDrawdownPct),
+          max_drawdown_usdt: round2(maxDrawdownUsdt),
+          volume: round2(volume),
+          fee_pct_volume: volume > 0 ? round2((fees / volume) * 100, 3) : 0,
+          balance_basis: dryRunBalance,
+          avg_exposure_usdt: round2(avgExposure),
+          max_exposure_usdt: round2(maxExposure),
+          utilization_pct: dryRunBalance > 0 ? round2((avgExposure / dryRunBalance) * 100, 1) : null,
+          target: {
+            min_trades: minTrades,
+            target_trades: targetTrades,
+            pf_target: pfTarget,
+            status,
+            passed,
+          },
+          model: {
+            fee_pct_per_side: DRY_RUN_FEE_PCT,
+            slippage_pct_per_side: DRY_RUN_SLIPPAGE_PCT,
+            maker_entry_fill_pct: DRY_RUN_MAKER_FILL_PCT,
+          },
         });
       }
       if (path === "/api/v1/market/pulse" && method === "GET") {
@@ -1513,20 +1718,30 @@ export default {
             WHERE ${where}
             ORDER BY t.created_at DESC LIMIT ${safeLimit} OFFSET ${safeOffset}`,
         ).bind(...binds).all<any>();
-        const items = (results || []).map((t: any) => ({
+        const items = (results || []).map((t: any) => {
+          const sellFee = Number(t.fee || 0);
+          const entryFee = Number(t.entry_fee ?? t.entry_fee_value ?? 0) || 0;
+          const net = Number(t.net_pnl ?? t.pnl ?? 0) || 0;
+          const totalFees = sellFee + entryFee;
+          const buyCost = Number(t.entry_cost ?? t.cost ?? 0) || 0;
+          const closedMs = dbUtcMs(t.closed_at || t.created_at);
+          const openedMs = dbUtcMs(t.entry_created_at);
+          return {
           id: t.id,
           symbol: String(t.symbol || ""),
           amount: Number(t.amount || 0),
           sell_price: Number(t.price || 0),
           sell_proceeds: Number(t.cost || t.price * t.amount || 0),
-          sell_fee: Number(t.fee || 0),
+          sell_fee: sellFee,
           pnl: Number(t.pnl || 0),
-          net_pnl: Number(t.net_pnl ?? t.pnl ?? 0),
-          net: Number(t.net_pnl ?? t.pnl ?? 0),
-          gross_pnl: Number(t.pnl || 0),
-          total_fees: Number(t.fee || 0),
-          pnl_pct: null,
-          duration_sec: null,
+          net_pnl: net,
+          net,
+          gross_pnl: net + totalFees,
+          total_fees: totalFees,
+          pnl_pct: buyCost > 0 ? round2((net / buyCost) * 100, 3) : null,
+          duration_sec: openedMs !== null && closedMs !== null && closedMs >= openedMs
+            ? Math.round((closedMs - openedMs) / 1000)
+            : null,
           entry_trade_id: t.entry_trade_id ?? null,
           entry_fee: Number(t.entry_fee || 0),
           reason: t.reason ?? null,
@@ -1550,14 +1765,35 @@ export default {
           review_id: t.review_id ?? null,
           review_score: t.review_score != null ? Number(t.review_score) : null,
           review_verdict: t.review_verdict ?? null,
-        }));
+          };
+        });
         // The totals follow the same filters — otherwise the «Демо» tab showed
         // the totals of every trade, live ones included.
         const totals = await env.DB.prepare(
-          `SELECT COUNT(*) AS total, SUM(t.pnl) AS pnl, SUM(CASE WHEN t.pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN t.pnl<0 THEN 1 ELSE 0 END) AS losses FROM trades t WHERE ${where}`,
+          `SELECT COUNT(*) AS total,
+                  SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) > 0 THEN 1 ELSE 0 END) AS wins,
+                  SUM(CASE WHEN COALESCE(t.net_pnl, t.pnl) < 0 THEN 1 ELSE 0 END) AS losses,
+                  SUM(COALESCE(t.net_pnl, t.pnl, 0)) AS net,
+                  SUM(COALESCE(t.fee, 0) + COALESCE(t.entry_fee, e.fee, 0)) AS fees
+             FROM trades t
+             LEFT JOIN trades e ON e.id = t.entry_trade_id
+            WHERE ${where}`,
         ).bind(...binds).first<any>();
-        const gross = Number(totals?.pnl || 0);
-        return json({ items, total: Number(totals?.total || 0), totals: { gross, fees: 0, net: gross, wins: Number(totals?.wins || 0), losses: Number(totals?.losses || 0) }, limit, offset });
+        const fees = Number(totals?.fees || 0);
+        const net = Number(totals?.net || 0);
+        return json({
+          items,
+          total: Number(totals?.total || 0),
+          totals: {
+            gross: round2(net + fees),
+            fees: round2(fees),
+            net: round2(net),
+            wins: Number(totals?.wins || 0),
+            losses: Number(totals?.losses || 0),
+          },
+          limit,
+          offset,
+        });
       }
 
       // --- Full statistics reset ---
@@ -1698,6 +1934,7 @@ export default {
         const days = body.days || 30;
         const balance = body.balance || 1000;
         const reports: BacktestReport[] = [];
+        const skipped: Array<{ symbol: string; reason: string }> = [];
         let rawConfig: any = body.config_override || {};
         if (body.strategy_id) {
           const strategy = await env.DB.prepare("SELECT params FROM strategies WHERE id = ?")
@@ -1711,14 +1948,19 @@ export default {
         for (const symbol of symbols) {
           let candles: Awaited<ReturnType<typeof fetchCandleHistory>>;
           try {
-            candles = (await loadBacktestCandles(
+            const loaded = await loadBacktestCandles(
               symbol,
               Math.min(Math.max(days*24+120,150),2280),
-            )).candles;
-          } catch {
+            );
+            candles = loaded.candles;
+          } catch (cause) {
+            skipped.push({ symbol, reason: `история не загрузилась: ${cause instanceof Error ? cause.message : "ошибка сети"}` });
             continue;
           }
-          if (candles.length < 150) continue;
+          if (candles.length < 150) {
+            skipped.push({ symbol, reason: `мало истории: ${candles.length} баров из 150` });
+            continue;
+          }
           let btcCandles = candles;
           if (symbol !== "BTC/USDT") {
             try {
@@ -1730,13 +1972,32 @@ export default {
               btcCandles = [];
             }
           }
-          const report = await backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles, env });
-          reports.push(report);
+          try {
+            const report = await backtestSymbol(symbol, candles, rawConfig, { startBalance:balance, use4h:body.use4h!==false, btcCandles, env });
+            reports.push(report);
+          } catch (cause) {
+            skipped.push({ symbol, reason: `ошибка расчёта: ${cause instanceof Error ? cause.message : "неизвестная ошибка"}` });
+          }
         }
         const summary = summarizeBacktest(reports, balance);
         const trades = reports.flatMap(r=>r.trades).sort((a,b)=>a.entry_ts-b.entry_ts);
         const perSymbol = reports.map(r=>({ symbol:r.symbol,bars:r.bars,from:r.from,to:r.to,stats:r.stats }));
-        return json({ label:"Backtest", balance, days, use4h:body.use4h!==false, fee_pct:0.1, symbols:reports.map(r=>r.symbol), missing:symbols.filter(s=>!reports.some(r=>r.symbol===s)), short:[], stats:{...summary.stats, symbols:reports.length, days}, equity_curve:summary.equity_curve, per_symbol:perSymbol, trades });
+        return json({
+          label:"Backtest",
+          balance,
+          days,
+          use4h:body.use4h!==false,
+          fee_pct:0.1,
+          slippage_pct:0.05,
+          symbols:reports.map(r=>r.symbol),
+          missing:symbols.filter(s=>!reports.some(r=>r.symbol===s)),
+          skipped,
+          short:[],
+          stats:{...summary.stats, symbols:reports.length, days},
+          equity_curve:summary.equity_curve,
+          per_symbol:perSymbol,
+          trades,
+        });
       }
 
       // --- Self-improving optimizer (the client drives it one step per request) ---

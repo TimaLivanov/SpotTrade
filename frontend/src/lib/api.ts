@@ -15,6 +15,7 @@ import type {
   ClosePositionResult,
   ClosedTradesResponse,
   CoinStatsResponse,
+  PerformanceReport,
   CreateBotPayload,
   CreateExchangePayload,
   UpdateBotPayload,
@@ -250,6 +251,13 @@ export const api = {
       removed: Record<string, number>;
     }>("/stats/reset", { method: "POST", body: JSON.stringify({ confirm: "СБРОС" }) }),
   /** Per-coin performance of closed trades: top profitable / top losing pairs. */
+  performance: (params: { since_reset?: boolean; mode?: "demo" | "live" } = {}) => {
+    const query = new URLSearchParams();
+    if (params.since_reset === false) query.set("since_reset", "0");
+    if (params.mode) query.set("mode", params.mode);
+    const qs = query.toString();
+    return request<PerformanceReport>(`/stats/performance${qs ? `?${qs}` : ""}`);
+  },
   coinStats: (params: { since_reset?: boolean; mode?: "demo" | "live"; limit?: number } = {}) => {
     const query = new URLSearchParams();
     if (params.since_reset === false) query.set("since_reset", "0");

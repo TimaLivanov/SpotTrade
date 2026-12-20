@@ -16,6 +16,24 @@ interface BotRef {
  */
 export const DRY_RUN_FEE_PCT = 0.1;
 export const DRY_RUN_SLIPPAGE_PCT = 0.05;
+/**
+ * Demo maker entry: the real Bybit bot places a post-only-ish limit at the best
+ * bid and skips the entry if it does not fill within ~3 seconds. In demo we
+ * model that honestly with a deterministic 65 % fill rate (no extra market
+ * slippage on the fill, fee still 0.1 %). A deterministic hash keeps the same
+ * signal from flipping between runs/tests.
+ */
+export const DRY_RUN_MAKER_FILL_PCT = 65;
+
+function dryMakerFills(symbol: string, minuteBucket: number): boolean {
+  let hash = 2166136261;
+  const text = `${symbol}:${minuteBucket}`;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 100 < DRY_RUN_MAKER_FILL_PCT;
+}
 
 /**
  * Find the buy that opened the position being sold.
@@ -126,10 +144,33 @@ export async function executeBuy(
     fee = order.fee || quoteAmount * (DRY_RUN_FEE_PCT / 100);
     orderId = order.id;
   } else {
-    price = signal.entry * (1 + DRY_RUN_SLIPPAGE_PCT / 100);
-    amount = quoteAmount / price;
-    cost = quoteAmount;
-    fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
+    const maker = config.execution.entryOrder !== "market" && account.exchange === "bybit";
+    if (maker) {
+      // Demo maker simulation: fill at the signal price without taker
+      // slippage (a limit at the bid gets the quoted price, not worse), or
+      // skip the entry like the live bot does when the limit times out.
+      if (!dryMakerFills(symbol, Math.floor(Date.now() / 60_000))) {
+        await logEvent(env, "info", `Демо-лимитка ${symbol} не исполнилась — вход пропущен (maker)`, bot.id);
+        return {
+          tradeId: 0,
+          price: 0,
+          amount: 0,
+          addedToPosition: false,
+          skipped: true,
+          reason: "Лимитная заявка (maker) не исполнилась — демо-симуляция",
+        };
+      }
+      price = signal.entry;
+      amount = quoteAmount / price;
+      cost = quoteAmount;
+      fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
+    } else {
+      // Conservative taker path: worse buy price + taker fee.
+      price = signal.entry * (1 + DRY_RUN_SLIPPAGE_PCT / 100);
+      amount = quoteAmount / price;
+      cost = quoteAmount;
+      fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
+    }
   }
 
   const result = await env.DB.prepare(
@@ -261,7 +302,11 @@ export async function executeSell(
 
   const entryBotId = botIdOverride === undefined ? bot.id : botIdOverride;
   const entry = await resolveEntryTrade(env, account.id, symbol, position.id, entryBotId);
-  const entryFee = entry?.fee ?? 0;
+  // On a partial exit only the corresponding share of the entry commission
+  // belongs to this sell; charging the full entry fee on every partial would
+  // double-count it across the position's lifespan.
+  const entryShare = entry ? Math.min(1, amount / Math.max(entry.amount, amount)) : 1;
+  const entryFee = (entry?.fee ?? 0) * entryShare;
   const grossPnl = (price - position.avg_price) * amount;
   const pnl = grossPnl - fee;
   const netPnl = pnl - entryFee;
@@ -308,8 +353,8 @@ export async function executeSell(
 
   await logEvent(
     env,
-    pnl >= 0 ? "info" : "warning",
-    `SELL ${symbol} ${amount.toFixed(6)} @ ${price} PnL ${pnl.toFixed(2)} (${dryRun ? "dry" : "live"})`,
+    netPnl >= 0 ? "info" : "warning",
+    `SELL ${symbol} ${amount.toFixed(6)} @ ${price} PnL ${netPnl.toFixed(2)} (${dryRun ? "dry" : "live"})`,
     bot.id || null,
   );
   await notify(

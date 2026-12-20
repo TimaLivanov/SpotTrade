@@ -19,11 +19,12 @@ import type { Candle, Env } from "./types";
  *  - one open position per symbol, at most `maxOpenTrades` at once (0 = none),
  *  - entries fill at the bar's close, exits at the stop/target level (or the
  *    bar's open when it gapped through), same as the live engine,
- *  - taker fee on both sides, no slippage,
+ *  - taker fee + conservative slippage on both sides (0.1 % + 0.05 %),
  *  - position size = min(risk-based, maxPositionQuotePct) of current equity.
  */
 
 export const BACKTEST_FEE_PCT = 0.1;
+export const BACKTEST_SLIPPAGE_PCT = 0.05;
 
 export interface BacktestTrade {
   symbol: string;
@@ -36,9 +37,10 @@ export interface BacktestTrade {
   amount: number;
   cost: number;
   pnl: number;
-  /** Net of both fees. */
+  /** Net of both fees and slippage. */
   net_pnl: number;
   pnl_pct: number;
+  /** Commission + slippage paid on both sides. */
   fees: number;
   bars: number;
   entry_reason: string;
@@ -85,6 +87,7 @@ export interface BacktestReport {
 export interface BacktestOptions {
   startBalance?: number;
   feePct?: number;
+  slippagePct?: number;
   /** Apply the 4h direction gate (default true). Turn off to measure what it buys you. */
   use4h?: boolean;
   /** Minimum bars of history before the first entry is allowed (indicator warm-up). */
@@ -165,6 +168,10 @@ export async function backtestSymbol(
   const adaptive = config.kind === "adaptive";
   const startBalance = options.startBalance ?? 1000;
   const feePct = options.feePct ?? BACKTEST_FEE_PCT;
+  const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
+  // Slippage is modelled as an extra cost on both the entry notional and the
+  // exit proceeds — equivalent to filling 0.05 % worse on each side.
+  const costPct = feePct + slippagePct;
   const use4h = options.use4h !== false;
   const warmup = options.warmup ?? 120; // 120 h = 30 4h bars: the slow SMA needs 26, plus room
   const maxOpen = config.risk.maxOpenTrades > 0 ? config.risk.maxOpenTrades : Number.POSITIVE_INFINITY;
@@ -356,7 +363,7 @@ export async function backtestSymbol(
         const soldAmount = open.amount * partial.ratio;
         const soldCost = open.cost * partial.ratio;
         const proceeds = soldAmount * exit.price;
-        const fees = soldCost * (feePct / 100) + proceeds * (feePct / 100);
+        const fees = soldCost * (costPct / 100) + proceeds * (costPct / 100);
         const gross = proceeds - soldCost;
         const net = gross - fees;
         open.partial_gross += gross;
@@ -371,8 +378,8 @@ export async function backtestSymbol(
         equity += net;
       } else if (exit?.exit) {
         const proceeds = open.amount * exit.price;
-        const feeOut = proceeds * (feePct / 100);
-        const feeIn = open.cost * (feePct / 100);
+        const feeOut = proceeds * (costPct / 100);
+        const feeIn = open.cost * (costPct / 100);
         const pnl = proceeds - open.cost;
         const fees = feeIn + feeOut;
         const net = pnl - fees;
@@ -501,7 +508,7 @@ export async function backtestSymbol(
   if (open) {
     const lastBar = candles[candles.length - 1];
     const proceeds = open.amount * lastBar.close;
-    const fees = open.cost * (feePct / 100) + proceeds * (feePct / 100);
+    const fees = open.cost * (costPct / 100) + proceeds * (costPct / 100);
     const pnl = proceeds - open.cost;
     const net = pnl - fees;
     const totalPnl = open.partial_gross + pnl;

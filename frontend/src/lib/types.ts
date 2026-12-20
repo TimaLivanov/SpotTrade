@@ -409,6 +409,46 @@ export interface CoinStatsResponse {
   top_losing: CoinStats[];
 }
 
+/** Fee/slippage-aware scorecard of closed round-trips (demo gate). */
+export interface PerformanceReport {
+  mode: "all" | "demo" | "live";
+  since_reset: boolean;
+  reset_trade_id: number;
+  trades: number;
+  wins: number;
+  losses: number;
+  win_rate: number;
+  gross_pnl: number;
+  fees: number;
+  net_pnl: number;
+  profit_factor: number | null;
+  avg_win: number;
+  avg_loss: number;
+  expectancy: number;
+  avg_trade_pct: number | null;
+  avg_duration_hours: number | null;
+  max_drawdown_pct: number;
+  max_drawdown_usdt: number;
+  volume: number;
+  fee_pct_volume: number;
+  balance_basis: number;
+  avg_exposure_usdt: number;
+  max_exposure_usdt: number;
+  utilization_pct: number | null;
+  target: {
+    min_trades: number;
+    target_trades: number;
+    pf_target: number;
+    status: "collecting" | "minimum" | "enough" | string;
+    passed: boolean;
+  };
+  model: {
+    fee_pct_per_side: number;
+    slippage_pct_per_side: number;
+    maker_entry_fill_pct: number;
+  };
+}
+
 export interface ClosedTradesResponse {
   items: ClosedTrade[];
   total: number;
@@ -964,8 +1004,10 @@ export interface BacktestResult {
   balance: number;
   use4h: boolean;
   fee_pct: number;
+  slippage_pct?: number;
   symbols: string[];
   missing: string[];
+  skipped?: Array<{ symbol: string; reason: string }>;
   short: string[];
   stats: BacktestStats;
   equity_curve: Array<{ ts: number; equity: number }>;

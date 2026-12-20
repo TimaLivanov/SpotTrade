@@ -18,7 +18,7 @@ import {
   X,
 } from "lucide-react";
 import { api, errorMessage } from "@/lib/api";
-import type { Overview, Position, Trade, SignalRow, EventRow, ExchangeAccount, ManualTradePayload, ManualTradeResult, TradingModeState, Ticker } from "@/lib/types";
+import type { Overview, Position, Trade, SignalRow, EventRow, ExchangeAccount, ManualTradePayload, ManualTradeResult, TradingModeState, Ticker, PerformanceReport } from "@/lib/types";
 import { cn, formatAmount, formatDate, formatPrice, formatUsd, statusLabel } from "@/lib/utils";
 import { Badge, StatusBadge } from "@/components/ui/Badge";
 import { Button } from "@/components/ui/Button";
@@ -72,6 +72,7 @@ export default function PortfolioPage() {
   const [wipeText, setWipeText] = useState("");
   const [pnlResetAt, setPnlResetAt] = useState<string | null>(null);
   const [pnlResetTradeId, setPnlResetTradeId] = useState(0);
+  const [performance, setPerformance] = useState<PerformanceReport | null>(null);
 
   // Latest prices for the open positions (one ticker pull, matched by symbol).
   const currentPrices = useMemo(() => {
@@ -98,7 +99,7 @@ export default function PortfolioPage() {
   async function load() {
     setLoading(true);
     try {
-      const [pos, tr, sig, ev, settings, ex, overview] = await Promise.all([
+      const [pos, tr, sig, ev, settings, ex, overview, perf] = await Promise.all([
         api.listPositions(),
         api.listTrades(),
         api.listSignals(),
@@ -106,6 +107,7 @@ export default function PortfolioPage() {
         api.getSettings(),
         api.listExchanges(),
         api.overview(),
+        api.performance({ since_reset: true }).catch(() => null),
       ]);
       // Only open positions belong in the «Открытые позиции» block: closed
       // rows keep amount = 0 and the close route rejects them with 404.
@@ -121,6 +123,7 @@ export default function PortfolioPage() {
       setTradingEnabled(settings.trading_enabled !== "0");
       setPnlResetTradeId(Number(overview.pnl_reset?.trade_id ?? 0) || 0);
       setPnlResetAt(overview.pnl_reset?.at || null);
+      setPerformance(perf);
     } catch (error) {
       setNotice({ tone: "danger", text: `Не удалось загрузить данные: ${errorMessage(error)}` });
     } finally {
@@ -398,6 +401,72 @@ export default function PortfolioPage() {
           </div>
         </Card>
       </div>
+
+      <Card>
+        <CardHeader
+          title="Демо-отчёт с комиссиями"
+          description="Честная оценка после сброса: комиссии и проскальзывание уже в цене, цель — 30+ сделок и PF ≥ 1.3"
+          icon={<Activity size={16} />}
+        />
+        {!performance ? (
+          <p className="px-5 py-6 text-xs text-muted">Загрузка…</p>
+        ) : (
+          <div className="space-y-4 p-5">
+            <div
+              className={cn(
+                "rounded-lg border px-3 py-2 text-xs",
+                performance.target.passed
+                  ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-200"
+                  : performance.target.status === "enough"
+                    ? "border-amber-500/30 bg-amber-500/10 text-amber-200"
+                    : "border-line/70 bg-panel-2/40 text-slate-300",
+              )}
+            >
+              {performance.target.passed ? (
+                <>✓ Цель демо-этапа выполнена: {performance.trades} сделок, PF {performance.profit_factor?.toFixed(2) ?? "—"}, чистый PnL {signedUsd(performance.net_pnl)}.</>
+              ) : performance.target.status === "enough" ? (
+                <>Выборка {performance.trades} сделок есть, но цель не выполнена: нужны чистый PnL &gt; 0 и PF ≥ {performance.target.pf_target} (сейчас PF {performance.profit_factor?.toFixed(2) ?? "—"}, net {signedUsd(performance.net_pnl)}).</>
+              ) : (
+                <>Сбор выборки: {performance.trades} из {performance.target.min_trades} минимум / {performance.target.target_trades} цель. Не повышаем риск и не включаем реал раньше срока.</>
+              )}
+            </div>
+            <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-6">
+              <Metric label="Чистый PnL" value={signedUsd(performance.net_pnl)} tone={pnlClass(performance.net_pnl)} />
+              <Metric label="Валовый PnL" value={signedUsd(performance.gross_pnl)} tone={pnlClass(performance.gross_pnl)} />
+              <Metric label="Комиссии" value={formatUsd(performance.fees)} />
+              <Metric
+                label="Profit Factor"
+                value={performance.profit_factor === null ? "—" : performance.profit_factor.toFixed(2)}
+                tone={performance.profit_factor !== null && performance.profit_factor >= performance.target.pf_target ? "text-emerald-300" : undefined}
+              />
+              <Metric label="Винрейт" value={`${performance.win_rate.toFixed(1)}%`} hint={`${performance.wins} побед / ${performance.losses} убытков`} />
+              <Metric label="Матожидание" value={signedUsd(performance.expectancy)} tone={pnlClass(performance.expectancy)} hint="на сделку" />
+              <Metric label="Средняя прибыль" value={formatUsd(performance.avg_win)} tone="text-emerald-300" />
+              <Metric label="Средний убыток" value={formatUsd(performance.avg_loss)} tone="text-red-300" />
+              <Metric label="Средняя сделка" value={formatPct(performance.avg_trade_pct)} />
+              <Metric
+                label="Макс. просадка"
+                value={formatUsd(performance.max_drawdown_usdt)}
+                hint={`${performance.max_drawdown_pct.toFixed(2)}% от ${formatUsd(performance.balance_basis)}`}
+                tone="text-amber-300"
+              />
+              <Metric
+                label="Загрузка капитала"
+                value={performance.utilization_pct === null ? "—" : `${performance.utilization_pct.toFixed(1)}%`}
+                hint={`средняя позиция ${formatUsd(performance.avg_exposure_usdt)}`}
+              />
+              <Metric
+                label="Средняя длительность"
+                value={performance.avg_duration_hours === null ? "—" : `${performance.avg_duration_hours.toFixed(1)} ч`}
+                hint={`объём ${formatUsd(performance.volume)}`}
+              />
+            </div>
+            <p className="text-[11px] text-muted">
+              Модель: комиссия {performance.model.fee_pct_per_side}% за сторону, проскальзывание {performance.model.slippage_pct_per_side}% на входе/выходе (taker), maker-вход в демо исполняется в {performance.model.maker_entry_fill_pct}% случаев. Факт. комиссии/объём: {performance.fee_pct_volume}%.
+            </p>
+          </div>
+        )}
+      </Card>
 
       <Card>
         <CardHeader
@@ -991,6 +1060,27 @@ export default function PortfolioPage() {
           </div>
         </Modal>
       ) : null}
+    </div>
+  );
+}
+
+
+function Metric({
+  label,
+  value,
+  hint,
+  tone,
+}: {
+  label: string;
+  value: string;
+  hint?: string;
+  tone?: string;
+}) {
+  return (
+    <div className="rounded-lg border border-line/70 bg-panel-2/40 px-3 py-2">
+      <p className="text-[10px] uppercase tracking-wider text-muted">{label}</p>
+      <p className={cn("mt-0.5 text-sm font-semibold tabular-nums", tone ?? "text-slate-200")}>{value}</p>
+      {hint ? <p className="mt-0.5 text-[10px] text-muted">{hint}</p> : null}
     </div>
   );
 }

@@ -101,8 +101,9 @@ export interface StrategyConfig {
     /**
      * Live entry order type on Bybit: "limit" places a maker limit at the best
      * bid and skips the entry if it does not fill; "market" keeps the old
-     * taker behaviour. Demo (dry) always simulates the conservative market
-     * cost model regardless of this flag.
+     * taker behaviour. Demo (dry) models the same choice: maker entries fill
+     * at the signal price with a 65 % deterministic fill rate, market entries
+     * pay taker slippage; both pay the recorded commission.
      */
     entryOrder: "market" | "limit";
   };
