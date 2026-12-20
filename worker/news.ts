@@ -57,6 +57,8 @@ export interface NewsEvent {
   impact: NewsImpact;
   direction: NewsDirection;
   assets: string[];
+  /** One-sentence explanation of what the event affects (no price forecast). */
+  effect?: string;
 }
 
 export interface NewsAnalysis {
@@ -67,6 +69,8 @@ export interface NewsAnalysis {
   summary: string;
   events: NewsEvent[];
   model: string;
+  /** Bumped when the prompt schema changes (2 adds per-event `effect`). */
+  version?: number;
 }
 
 export interface NewsState {
@@ -89,6 +93,7 @@ export interface NewsDigest {
 }
 
 const STATE_KEY = "news_state_v1";
+const ANALYSIS_VERSION = 2;
 const FEED_TTL_MS = 15 * 60_000;
 const ANALYSIS_TTL_MS = 60 * 60_000;
 const ANALYSIS_RETRY_MS = 5 * 60_000;
@@ -240,6 +245,8 @@ function analysisDue(state: NewsState, now: number): boolean {
   if (state.analysis_failed_at && now - state.analysis_failed_at < ANALYSIS_RETRY_MS) return false;
   const newest = state.items[0]?.published_at ?? 0;
   if (state.analysis) {
+    // One-off re-analysis after a schema change (adds per-event `effect`).
+    if ((state.analysis.version ?? 1) < ANALYSIS_VERSION) return true;
     if (now - state.analysis.at < ANALYSIS_TTL_MS) return false;
     // Only spend a Groq call when there are headlines newer than the last summary.
     return newest > state.analysis.at;
@@ -276,10 +283,11 @@ async function analyzeNews(
             "Оцени только общий тон фона для крипторынка и выдели до 5 самых значимых событий. " +
             "Верни СТРОГО JSON без текста вокруг:\n" +
             '{"sentiment":"positive|neutral|negative","risk":0.0,"summary":"1-2 предложения на русском",' +
-            '"events":[{"id":0,"impact":"high|medium|low","direction":"bullish|bearish|neutral","assets":["BTC"]}]}\n' +
+            '"events":[{"id":0,"impact":"high|medium|low","direction":"bullish|bearish|neutral","assets":["BTC"],"effect":"1 предложение: на что влияет новость и для кого это риск или поддержка; без прогноза цены"}]}\n' +
             "risk 0..1: 0 — спокойный фон, 1 — сильный негатив/крупное событие. " +
             "impact: high только для действительно крупных событий (регулятор, крупный взлом, ставка ЦБ), иначе medium/low. " +
             "assets — тикеры монет (BTC, ETH...) или [\"MARKET\"], если событие общерыночное. " +
+            "effect — коротко и только по сути заголовка: например «санкции против биржи — риск ликвидности для всего рынка», «ставка ФРС — давление на рисковые активы», «партнёрство — локальный позитив для монеты». Не выдумывай цифры и не предсказывай цену. " +
             "Если заголовки нейтральные — sentiment=neutral, risk<=0.3, events=[].",
         },
         { role: "user", content: `Заголовки за последние 24 часа:\n${lines}` },
@@ -318,10 +326,11 @@ async function analyzeNews(
           impact,
           direction,
           assets,
+          effect: cleanText(String(raw?.effect || "")).slice(0, 240),
         });
       }
     }
-    state.analysis = { at: now, sentiment, risk, summary, events, model };
+    state.analysis = { at: now, sentiment, risk, summary, events, model, version: ANALYSIS_VERSION };
     state.analysis_error = undefined;
     state.analysis_failed_at = undefined;
   } catch (error) {

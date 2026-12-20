@@ -11,6 +11,122 @@ export interface RiskDecision {
   dryRun: boolean;
 }
 
+/**
+ * Account-level risk state, resolved once per bot per cycle. Recomputing the
+ * equity curve for every symbol would repeat the same query dozens of times.
+ */
+export interface RiskContext {
+  balance: number;
+  /** Current drawdown from the equity peak, %. */
+  drawdownPct: number;
+  /** Closed trades in a row with a negative net result. */
+  consecutiveLosses: number;
+  /** Net result of the last 20 closed trades, quote currency. */
+  recentNet: number;
+  /** Closed trades used for the calculation. */
+  trades: number;
+  /** Cached news risk (0…1); only lowers risk, never raises it. */
+  newsRisk: number;
+  /** Combined multiplier applied to the position size. */
+  multiplier: number;
+  /** Human-readable reasons for the multiplier. */
+  notes: string[];
+}
+
+/** Round-trip taker fee used by the edge filter: 0.1 % entry + 0.1 % exit. */
+const ROUND_TRIP_FEE_PCT = 0.2;
+
+export async function buildRiskContext(
+  env: Env,
+  account: ExchangeAccount,
+  config: StrategyConfig,
+  dryRun: boolean,
+  newsRisk = 0,
+): Promise<RiskContext> {
+  const risk = config.risk;
+  let balance: number;
+  if (dryRun) {
+    const pnl = await env.DB.prepare(
+      "SELECT COALESCE(SUM(COALESCE(net_pnl, pnl)), 0) AS total FROM trades WHERE exchange_account_id = ? AND side = 'sell' AND COALESCE(net_pnl, pnl) IS NOT NULL",
+    )
+      .bind(account.id)
+      .first<{ total: number }>();
+    balance = Math.max(0, risk.dryRunBalance + Number(pnl?.total || 0));
+  } else {
+    balance = await fetchBalance(account, env);
+  }
+
+  const { results: rows } = await env.DB.prepare(
+    "SELECT COALESCE(net_pnl, pnl, 0) AS net FROM trades WHERE exchange_account_id = ? AND side = 'sell' AND COALESCE(net_pnl, pnl) IS NOT NULL ORDER BY id DESC LIMIT 200",
+  )
+    .bind(account.id)
+    .all<{ net: number }>();
+  const nets = rows.map((r) => Number(r.net) || 0).reverse();
+
+  const totalNet = nets.reduce((sum, value) => sum + value, 0);
+  const startEquity = balance - totalNet;
+  let equity = startEquity;
+  let peak = startEquity;
+  for (const net of nets) {
+    equity += net;
+    if (equity > peak) peak = equity;
+  }
+  const drawdownPct = peak > 0 ? Math.max(0, ((peak - balance) / peak) * 100) : 0;
+
+  let consecutiveLosses = 0;
+  for (let i = nets.length - 1; i >= 0; i -= 1) {
+    if (nets[i] < 0) consecutiveLosses += 1;
+    else break;
+  }
+  const recentNet = nets.slice(-20).reduce((sum, value) => sum + value, 0);
+
+  const notes: string[] = [];
+  let multiplier = 1;
+  if (drawdownPct >= 8) {
+    multiplier *= 0.4;
+    notes.push(`просадка ${drawdownPct.toFixed(1)} %`);
+  } else if (drawdownPct >= 5) {
+    multiplier *= 0.6;
+    notes.push(`просадка ${drawdownPct.toFixed(1)} %`);
+  } else if (drawdownPct >= 3) {
+    multiplier *= 0.8;
+    notes.push(`просадка ${drawdownPct.toFixed(1)} %`);
+  }
+  if (consecutiveLosses >= 3) {
+    multiplier *= 0.6;
+    notes.push(`${consecutiveLosses} убытка подряд`);
+  } else if (consecutiveLosses >= 2) {
+    multiplier *= 0.8;
+    notes.push(`${consecutiveLosses} убытка подряд`);
+  }
+  if (newsRisk >= 0.7) {
+    multiplier *= 0.5;
+    notes.push(`новостной риск ${newsRisk.toFixed(2)}`);
+  } else if (newsRisk >= 0.5) {
+    multiplier *= 0.75;
+    notes.push(`новостной риск ${newsRisk.toFixed(2)}`);
+  }
+  // Only a confirmed, calm equity curve earns a small boost. The cap keeps a
+  // lucky streak from turning into an oversized position.
+  if (drawdownPct < 1 && consecutiveLosses === 0 && recentNet > 0 && nets.length >= 20) {
+    multiplier *= 1.1;
+    notes.push("рост без просадки");
+  }
+  const maxMultiplier = Math.max(1, Number(risk.maxRiskMultiplier) || 1.2);
+  multiplier = Math.min(maxMultiplier, Math.max(0.25, multiplier));
+
+  return {
+    balance,
+    drawdownPct,
+    consecutiveLosses,
+    recentNet,
+    trades: nets.length,
+    newsRisk,
+    multiplier,
+    notes,
+  };
+}
+
 export async function evaluateRisk(
   env: Env,
   account: ExchangeAccount,
@@ -20,6 +136,10 @@ export async function evaluateRisk(
   botId?: number | null,
   /** AdaptiveTrend: BTC-regime multiplier applied to the size (1 = full). */
   sizeFactor = 1,
+  /** Cached news risk 0…1: high values only reduce the position. */
+  newsRisk = 0,
+  /** Precomputed account risk state (once per bot per cycle). */
+  riskContext?: RiskContext | null,
 ): Promise<RiskDecision> {
   const dryRun =
     dryRunOverride ?? (config.execution.mode !== "live" || env.DRY_RUN !== "false");
@@ -66,9 +186,11 @@ export async function evaluateRisk(
   }
 
   let balance: number;
-  if (dryRun) {
+  if (riskContext) {
+    balance = riskContext.balance;
+  } else if (dryRun) {
     const pnl = await env.DB.prepare(
-      "SELECT COALESCE(SUM(pnl), 0) AS total FROM trades WHERE exchange_account_id = ? AND pnl IS NOT NULL",
+      "SELECT COALESCE(SUM(COALESCE(net_pnl, pnl)), 0) AS total FROM trades WHERE exchange_account_id = ? AND side = 'sell' AND COALESCE(net_pnl, pnl) IS NOT NULL",
     )
       .bind(account.id)
       .first<{ total: number }>();
@@ -92,7 +214,7 @@ export async function evaluateRisk(
   }
 
   const loss = await env.DB.prepare(
-    "SELECT COALESCE(SUM(pnl), 0) AS total FROM trades WHERE exchange_account_id = ? AND pnl < 0 AND date(created_at) = date('now')",
+    "SELECT COALESCE(SUM(COALESCE(net_pnl, pnl)), 0) AS total FROM trades WHERE exchange_account_id = ? AND COALESCE(net_pnl, pnl) < 0 AND date(created_at) = date('now')",
   )
     .bind(account.id)
     .first<{ total: number }>();
@@ -113,6 +235,26 @@ export async function evaluateRisk(
     return { approved: false, reason: "Некорректный стоп-лосс", quoteAmount: 0, balance, dryRun };
   }
 
+  // Cost-aware gate: a target that is barely wider than the round-trip fee has
+  // no edge after commission. The multiplier is configurable; 0 disables it.
+  const minEdgeMult = Number(risk.minEdgeFeeMult ?? 5);
+  const target = Number(signal.take_profit);
+  if (minEdgeMult > 0 && target > 0) {
+    const targetMovePct = ((target - signal.entry) / signal.entry) * 100;
+    const minEdgePct = ROUND_TRIP_FEE_PCT * minEdgeMult;
+    if (targetMovePct < minEdgePct) {
+      return {
+        approved: false,
+        reason: `Цель ${targetMovePct.toFixed(2)}% ниже минимума ${minEdgePct.toFixed(2)}% (комиссии ×${minEdgeMult})`,
+        quoteAmount: 0,
+        balance,
+        dryRun,
+      };
+    }
+  }
+
+  const ctx = riskContext ?? (await buildRiskContext(env, account, config, dryRun, newsRisk).catch(() => null));
+
   // Open positions already lock part of the deposit. In dry-run the balance is
   // virtual and nothing is actually deducted, so without this the bot bought
   // 10 × 20 % = 200 % of a 1000 USDT deposit. Live free balance already excludes
@@ -131,8 +273,25 @@ export async function evaluateRisk(
   const qtyByRisk = riskAmount / stopDistance;
   const costByRisk = qtyByRisk * signal.entry;
   const maxCost = (balance * risk.maxPositionQuotePct) / 100;
-  const factor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
+  const regimeFactor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
+
+  // Dynamic risk: drawdown / losing streak / news lower the size; extreme
+  // volatility (wide stop vs price) adds another discount. Nothing here can
+  // exceed the configured base risk, except the small confirmed-growth boost.
+  const dynamicEnabled = risk.dynamicRisk !== false;
+  const dynamicFactor = dynamicEnabled && ctx ? ctx.multiplier : 1;
+  const volatilityPct = (stopDistance / signal.entry) * 100;
+  const volFactor = volatilityPct > 8 ? 0.6 : volatilityPct > 5 ? 0.8 : 1;
+  const factor = regimeFactor * dynamicFactor * volFactor;
   const quoteAmount = Math.min(costByRisk, maxCost, available) * factor;
+  const reasonParts: string[] = [];
+  if (regimeFactor < 1) reasonParts.push(`режим BTC ×${regimeFactor.toFixed(2)}`);
+  if (dynamicFactor !== 1) {
+    reasonParts.push(
+      `динамика ×${dynamicFactor.toFixed(2)}${ctx?.notes.length ? `: ${ctx.notes.join(", ")}` : ""}`,
+    );
+  }
+  if (volFactor < 1) reasonParts.push(`волатильность ×${volFactor} (стоп ${volatilityPct.toFixed(1)}%)`);
 
   if (quoteAmount < 5) {
     const noFree = dryRun && available < 5 && available < Math.min(costByRisk, maxCost);
@@ -140,7 +299,7 @@ export async function evaluateRisk(
       approved: false,
       reason: noFree
         ? `Недостаточно свободного баланса: открыто позиций на ${(balance - available).toFixed(2)} из ${balance.toFixed(2)} ${risk.quote}`
-        : `Слишком маленький размер сделки (${quoteAmount.toFixed(2)} ${risk.quote})${factor < 1 ? ` после режима BTC ×${factor}` : ""}`,
+        : `Слишком маленький размер сделки (${quoteAmount.toFixed(2)} ${risk.quote})${reasonParts.length ? ` после ${reasonParts.join("; ")}` : ""}`,
       quoteAmount: 0,
       balance,
       dryRun,
@@ -149,7 +308,7 @@ export async function evaluateRisk(
 
   return {
     approved: true,
-    reason: `Риск ${riskAmount.toFixed(2)} ${risk.quote}, размер ${quoteAmount.toFixed(2)} ${risk.quote}${factor < 1 ? ` (режим BTC ×${factor})` : ""}`,
+    reason: `Риск ${(riskAmount * factor).toFixed(2)} ${risk.quote}, размер ${quoteAmount.toFixed(2)} ${risk.quote}${reasonParts.length ? ` (${reasonParts.join("; ")})` : ""}`,
     quoteAmount: round(quoteAmount, 2),
     balance,
     dryRun,

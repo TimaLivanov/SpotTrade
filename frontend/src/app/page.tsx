@@ -26,6 +26,7 @@ import { Badge, StatusBadge } from "@/components/ui/Badge";
 import { ClosedTradesModal, formatPct, pnlClass, signedUsd } from "@/components/ClosedTrades";
 import { SignalsTable } from "@/components/SignalsList";
 import { MarketPulseCard } from "@/components/MarketPulse";
+import { NewsCard } from "@/components/NewsCard";
 import { PriceTicker } from "@/components/PriceTicker";
 import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
@@ -331,6 +332,9 @@ export default function DashboardPage() {
 
       {/* What the market looks like right now: BTC + the strongest coins. */}
       <MarketPulseCard />
+
+      {/* Cached free-source news background: context, not a price forecast. */}
+      <NewsCard />
 
       <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
         <KpiCard

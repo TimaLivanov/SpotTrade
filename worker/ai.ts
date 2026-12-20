@@ -249,7 +249,8 @@ export async function aiConfirmSignal(
             .map(
               (e) =>
                 `- [${e.impact}/${e.direction}] ${e.title.slice(0, 140)} (${e.source}, ` +
-                `${new Date(e.published_at).toISOString().slice(0, 16).replace("T", " ")} UTC; ${e.assets.join(",") || "MARKET"})`,
+                `${new Date(e.published_at).toISOString().slice(0, 16).replace("T", " ")} UTC; ${e.assets.join(",") || "MARKET"})` +
+                (e.effect ? ` — ${e.effect}` : ""),
             )
             .join("\n")
         : "") +

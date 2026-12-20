@@ -713,6 +713,56 @@ export interface HealthResponse {
   trading_enabled?: boolean;
 }
 
+export type NewsImpact = "high" | "medium" | "low";
+export type NewsDirection = "bullish" | "bearish" | "neutral";
+export type NewsSentiment = "positive" | "neutral" | "negative";
+
+export interface NewsEvent {
+  id: string;
+  title: string;
+  source: string;
+  published_at: number;
+  impact: NewsImpact;
+  direction: NewsDirection;
+  assets: string[];
+  effect?: string;
+}
+
+export interface NewsAnalysis {
+  at: number;
+  sentiment: NewsSentiment;
+  risk: number;
+  summary: string;
+  events: NewsEvent[];
+  model?: string;
+}
+
+export interface NewsItem {
+  id: string;
+  title: string;
+  source: string;
+  link: string;
+  published_at: number;
+}
+
+export interface NewsDigest {
+  at: number;
+  sentiment: NewsSentiment;
+  risk: number;
+  summary: string;
+  events: NewsEvent[];
+}
+
+export interface NewsResponse {
+  fetched_at: number;
+  attempted_at: number;
+  last_error: string | null;
+  analysis_error: string | null;
+  analysis: NewsAnalysis | null;
+  digest: NewsDigest | null;
+  items: NewsItem[];
+}
+
 export interface Candle {
   ts: number;
   open: number;

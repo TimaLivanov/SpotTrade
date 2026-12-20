@@ -13,7 +13,7 @@ import {
   tradablePairs,
 } from "./exchanges";
 import { executeBuy, executeSell } from "./execution";
-import { evaluateRisk } from "./risk";
+import { buildRiskContext, evaluateRisk, type RiskContext } from "./risk";
 import { aggregateCandles, DAILY_TIMEFRAME, ENTRY_TIMEFRAME, higherTrend, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
 import { barsSince, manageClassic, roundPrice, type ExitDecision } from "./exits";
 import { breakoutExitConfig, breakoutStep, breakoutSupportLevel, chaseStretch, entryBreakout, isChasingEntry } from "./level_exit";
@@ -662,6 +662,15 @@ async function runBot(
   // Cached news digest: one D1 read per bot per cycle, zero external requests;
   // null until the first feed refresh + summary has succeeded.
   const news = await getNewsDigest(env).catch(() => null);
+  // Dynamic risk state: equity curve, losing streak and cached news risk are
+  // resolved once per bot, then applied to every signal of this cycle.
+  const riskContext: RiskContext | null = await buildRiskContext(
+    env,
+    account,
+    config,
+    dryRun,
+    news?.risk ?? 0,
+  ).catch(() => null);
   const { results: openRows } = await env.DB.prepare(
     "SELECT symbol, avg_price FROM positions WHERE bot_id = ? AND status = 'open' AND amount > 0",
   )
@@ -936,7 +945,7 @@ async function runBot(
 
       let tradeId: number | null = null;
       if (status === "approved" && enabled) {
-          const risk = await evaluateRisk(env, account, config, signal, dryRun, bot.id, sizeFactor);
+          const risk = await evaluateRisk(env, account, config, signal, dryRun, bot.id, sizeFactor, news?.risk ?? 0, riskContext);
         if (!risk.approved) {
           status = "rejected";
           rejection = risk.reason;

@@ -159,9 +159,27 @@ export default function BacktestPage() {
   const [progress, setProgress] = useState<{ done: number; total: number; symbol: string; bars: number; need: number } | null>(null);
   const [error, setError] = useState("");
   const [loadFailed, setLoadFailed] = useState<string[]>([]);
+  const [replayFailed, setReplayFailed] = useState<string[]>([]);
   const [result, setResult] = useState<BacktestResult | null>(null);
   const [showTrades, setShowTrades] = useState(false);
   const [togglingDraft, setTogglingDraft] = useState(false);
+
+  // Long multi-coin replays on a phone get killed when the screen locks. The
+  // Wake Lock API keeps it awake while a run is in progress; unsupported
+  // browsers just ignore it.
+  useEffect(() => {
+    if (!loading) return;
+    let sentinel: { release: () => Promise<void> } | null = null;
+    const wakeLock = (navigator as unknown as { wakeLock?: { request: (type: string) => Promise<{ release: () => Promise<void> }> } }).wakeLock;
+    if (wakeLock) {
+      wakeLock.request("screen").then((lock) => {
+        sentinel = lock;
+      }).catch(() => undefined);
+    }
+    return () => {
+      void sentinel?.release().catch(() => undefined);
+    };
+  }, [loading]);
 
   useEffect(() => {
     api
@@ -251,12 +269,23 @@ export default function BacktestPage() {
       const share = deposit / chunks.length;
       const parts: BacktestResult[] = [];
       let done = 0;
+      const failed: string[] = [];
       for (const chunk of chunks) {
         setProgress({ done, total: usable.length, symbol: chunk.join(", "), bars: 0, need: 0 });
-        parts.push(await runChunk(chunk, share, override));
+        try {
+          parts.push(await runChunk(chunk, share, override));
+        } catch {
+          // One heavy coin / dropped phone connection must not cancel the
+          // whole report: skip the chunk and tell the user which coins failed.
+          failed.push(...chunk);
+        }
         done += chunk.length;
       }
+      setReplayFailed(failed);
       setProgress(null);
+      if (!parts.length) {
+        throw new Error("Ни один кусок не прогнался: связь с API оборвалась. Попробуйте ещё раз.");
+      }
       return parts.length === 1 ? parts[0] : mergeResults(parts, deposit);
     },
     // runChunk only closes over the same inputs; it is defined below.
@@ -336,6 +365,7 @@ export default function BacktestPage() {
     setError("");
     setResult(null);
     setLoadFailed([]);
+    setReplayFailed([]);
     setLoading(true);
     try {
       const usable = await ensureHistory();
@@ -482,6 +512,12 @@ export default function BacktestPage() {
 
         <div className="space-y-4">
           {error ? <Notice tone="danger">{error}</Notice> : null}
+          {replayFailed.length ? (
+            <Notice tone="warning">
+              Не прогнаны монеты: {replayFailed.join(", ")}. Отчёт построен по остальным; связь с API
+              оборвалась на этих кусках — можно повторить позже.
+            </Notice>
+          ) : null}
 
           {progress ? (
             <Card>

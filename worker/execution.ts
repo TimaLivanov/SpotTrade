@@ -10,6 +10,14 @@ interface BotRef {
 }
 
 /**
+ * Demo executions must show the same costs as a real order, otherwise the demo
+ * always looks better than live. Taker fee is the standard 0.1 % per side;
+ * slippage is a conservative 0.05 % per fill (worse buy, worse sell).
+ */
+export const DRY_RUN_FEE_PCT = 0.1;
+export const DRY_RUN_SLIPPAGE_PCT = 0.05;
+
+/**
  * Find the buy that opened the position being sold.
  * Primary source: positions.entry_trade_id. Fallback (legacy rows): the latest
  * buy on the same account+symbol that is not yet claimed by another sell.
@@ -98,8 +106,15 @@ export async function executeBuy(
     price = order.price || price;
     amount = order.amount || amount;
     cost = order.cost || quoteAmount;
-    fee = order.fee || 0;
+    // Some venues do not return the fee in the order response; fall back to
+    // the standard taker rate instead of silently recording zero.
+    fee = order.fee || quoteAmount * (DRY_RUN_FEE_PCT / 100);
     orderId = order.id;
+  } else {
+    price = signal.entry * (1 + DRY_RUN_SLIPPAGE_PCT / 100);
+    amount = quoteAmount / price;
+    cost = quoteAmount;
+    fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
   }
 
   const result = await env.DB.prepare(
@@ -222,8 +237,11 @@ export async function executeSell(
     const order = await marketSellBase(account, env, symbol, amount);
     price = order.price || price;
     amount = order.amount || amount;
-    fee = order.fee || 0;
+    fee = order.fee || amount * price * (DRY_RUN_FEE_PCT / 100);
     orderId = order.id;
+  } else {
+    price = price * (1 - DRY_RUN_SLIPPAGE_PCT / 100);
+    fee = amount * price * (DRY_RUN_FEE_PCT / 100);
   }
 
   const entryBotId = botIdOverride === undefined ? bot.id : botIdOverride;

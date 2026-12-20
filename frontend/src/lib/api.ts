@@ -27,6 +27,7 @@ import type {
   ParsedSignal,
   Position,
   MarketPulse,
+  NewsResponse,
   PulseWindow,
   SignalRow,
   Strategy,
@@ -156,6 +157,12 @@ export const api = {
 
   health: () => request<HealthResponse>("/health"),
   overview: () => request<Overview>("/overview"),
+  news: () => request<NewsResponse>("/news"),
+  refreshNews: () =>
+    request<{ ok: boolean; fetched_at: number; last_error: string | null; analysis_error: string | null; items: number }>(
+      "/news/refresh",
+      { method: "POST" },
+    ),
 
   tradingMode: () => request<TradingModeState>("/trading-mode"),
   setTradingMode: (mode: TradingMode) =>

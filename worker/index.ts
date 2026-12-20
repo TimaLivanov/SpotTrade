@@ -368,11 +368,13 @@ export default {
         const bots = await env.DB.prepare("SELECT COUNT(*) AS total, SUM(CASE WHEN status='running' THEN 1 ELSE 0 END) AS running FROM bots").first<any>();
         const positions = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open' AND amount > 0").first<any>();
         const trades = await env.DB.prepare(
-          "SELECT COUNT(*) AS total, SUM(CASE WHEN pnl>0 THEN 1 ELSE 0 END) AS wins, SUM(CASE WHEN pnl IS NOT NULL THEN pnl ELSE 0 END) AS pnl FROM trades WHERE status!='open' AND pnl IS NOT NULL AND id > ?",
+          "SELECT COUNT(*) AS total, SUM(CASE WHEN COALESCE(net_pnl, pnl) > 0 THEN 1 ELSE 0 END) AS wins, SUM(COALESCE(net_pnl, pnl, 0)) AS pnl FROM trades WHERE status!='open' AND COALESCE(net_pnl, pnl) IS NOT NULL AND id > ?",
         ).bind(resetTradeId).first<any>();
         const recentTrades = await env.DB.prepare("SELECT * FROM trades ORDER BY created_at DESC LIMIT 10").all<any>();
         const openPositions = await env.DB.prepare("SELECT * FROM positions WHERE status='open' AND amount > 0 ORDER BY id").all<any>();
-        const topCoins = await env.DB.prepare("SELECT symbol, SUM(pnl) AS net_pnl, COUNT(*) AS trades FROM trades GROUP BY symbol ORDER BY net_pnl DESC LIMIT 7").all<any>();
+        const topCoins = await env.DB.prepare(
+          "SELECT symbol, SUM(COALESCE(net_pnl, pnl, 0)) AS net_pnl, COUNT(*) AS trades FROM trades WHERE COALESCE(net_pnl, pnl) IS NOT NULL AND id > ? GROUP BY symbol ORDER BY net_pnl DESC LIMIT 7",
+        ).bind(resetTradeId).all<any>();
         const signalCount = await env.DB.prepare("SELECT COUNT(*) AS total FROM signals").first<{ total: number }>();
         const recentSignals = await env.DB.prepare(
           `SELECT s.*, b.name AS bot_name

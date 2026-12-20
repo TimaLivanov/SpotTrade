@@ -84,6 +84,16 @@ export interface StrategyConfig {
     dailyLossLimitPct: number;
     quote: string;
     dryRunBalance: number;
+    /**
+     * Minimum take-profit distance expressed in round-trip fees. 5 means the
+     * target must be at least 5 × (0.1 % + 0.1 %) = 1 % away, otherwise the
+     * trade is skipped: after fees such a setup has almost no edge.
+     */
+    minEdgeFeeMult: number;
+    /** Scale risk down on drawdown / losing streak / volatility / news risk. */
+    dynamicRisk: boolean;
+    /** Ceiling for the positive part of the dynamic multiplier (1 = no boost). */
+    maxRiskMultiplier: number;
   };
   ai: { enabled: boolean; confirm: boolean; minConfidence: number };
   execution: { mode: "signal" | "dry" | "live" };
@@ -259,6 +269,9 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     dailyLossLimitPct: 7,
     quote: "USDT",
     dryRunBalance: 1000,
+    minEdgeFeeMult: 5,
+    dynamicRisk: true,
+    maxRiskMultiplier: 1.2,
   },
   ai: { enabled: true, confirm: true, minConfidence: 0.6 },
   execution: { mode: "dry" },
