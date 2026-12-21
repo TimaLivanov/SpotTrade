@@ -6,8 +6,10 @@ import {
   describeChanges,
   recordVersion,
   setSuggestionStatus,
+  type AnalysisFact,
   type SuggestionChange,
 } from "./lessons";
+import { applyStyle, normalizeCoinStyle } from "./profiles";
 import { mergeConfig, type Env, type StrategyConfig } from "./types";
 
 /**
@@ -16,13 +18,15 @@ import { mergeConfig, type Env, type StrategyConfig } from "./types";
  * A running bot is eligible for an automatic review when, since its last
  * review, it has closed at least 10 trades and at least 3 of them were losing.
  * The same bot is reviewed at most once per 24 hours. The AI analysis proposes
- * tunable parameter changes; those changes are applied to a CLONE of the
- * strategy named «<original> · улучш. #N». The original strategy is never
- * touched. The user is notified in the UI and Telegram, and the bot keeps
- * trading the original strategy until the switch is explicitly confirmed.
+ * tunable parameter changes; every change is fact-checked first (stop widening
+ * needs post-exit evidence). Accepted changes are applied to a CLONE of the
+ * strategy named «<original> · улучш. #N» and the bot is switched to the clone
+ * AUTOMATICALLY — even while positions are open: every open position already
+ * carries its own exit_config snapshot, so a switch never moves its stop rules.
  *
- * Switching and rolling back are blocked while the bot has an open position:
- * the strategy's exits and parameters must not change under a live trade.
+ * After AUTO_EVAL_MIN_TRADES closed trades on the clone the switch is judged:
+ * better than the old strategy -> the old strategy is soft-archived
+ * (archived_at); worse -> automatic rollback and the clone is archived.
  */
 
 export interface ImprovementView {
@@ -196,19 +200,109 @@ export async function listSwitches(env: Env, limit = 50): Promise<SwitchView[]> 
   return (results || []).map(rowToSwitch);
 }
 
-async function openPositionCount(env: Env, botId: number): Promise<number> {
-  const row = await env.DB.prepare(
-    "SELECT COUNT(*) AS total FROM positions WHERE bot_id = ? AND status = 'open' AND amount > 0",
-  )
-    .bind(botId)
-    .first<{ total: number }>();
-  return Number(row?.total || 0);
-}
-
 function improvementCloneName(sourceName: string, n: number): string {
   const suffix = ` · улучш. #${n}`;
   const base = sourceName.slice(0, Math.max(1, 120 - suffix.length));
   return `${base}${suffix}`;
+}
+
+/** Closed trades on the improved strategy needed before it is judged against the old one. */
+export const AUTO_EVAL_MIN_TRADES = 10;
+
+const STOP_WIDENING_PATHS = new Set([
+  "indicators.adaptive.initialStopMult",
+  "indicators.atr.slMult",
+  "exit.stopLossPct",
+]);
+
+/**
+ * Fact check before an improvement may be applied automatically.
+ * The stop-widening advice from analysis #5 was wrong: all losing trades kept
+ * falling after the stop-out, so a wider stop would only have lost more.
+ * A wider stop is accepted only when most losing trades actually recovered
+ * back to entry within 24 h after the exit (post_exit_returned_to_entry),
+ * and every change must point at the trades that were really analysed.
+ */
+export function validateAutoChanges(
+  changes: SuggestionChange[],
+  facts: AnalysisFact[],
+): { accepted: SuggestionChange[]; rejected: Array<{ change: SuggestionChange; reason: string }> } {
+  const accepted: SuggestionChange[] = [];
+  const rejected: Array<{ change: SuggestionChange; reason: string }> = [];
+  const analyzedIds = new Set(facts.map((f) => f.trade_id));
+  const withPostExit = facts.filter((f) => f.post_exit_bars > 0 && f.post_exit_returned_to_entry !== null);
+  const recovered = withPostExit.filter((f) => f.post_exit_returned_to_entry === true).length;
+  const stopsWiderIsJustified =
+    withPostExit.length >= 2 && recovered > withPostExit.length / 2;
+
+  for (const change of changes) {
+    if (STOP_WIDENING_PATHS.has(change.path) && Number(change.to) > Number(change.from)) {
+      if (!stopsWiderIsJustified) {
+        rejected.push({
+          change,
+          reason:
+            `расширение стопа не подтверждено post-exit фактами: ` +
+            `${recovered}/${withPostExit.length} убыточных сделок вернулись к входу за 24 ч после выхода` +
+            (withPostExit.length === 0 ? " (данных после выхода нет)" : ""),
+        });
+        continue;
+      }
+    }
+    if (change.trade_ids.length > 0 && !change.trade_ids.some((id) => analyzedIds.has(id))) {
+      rejected.push({
+        change,
+        reason: "ссылается на сделки, которых не было в разборе",
+      });
+      continue;
+    }
+    if (change.trade_ids.length === 0 && facts.length > 0) {
+      rejected.push({
+        change,
+        reason: "нет ссылки ни на одну разобранную сделку (совет не подтверждён фактами)",
+      });
+      continue;
+    }
+    accepted.push(change);
+  }
+  return { accepted, rejected };
+}
+
+/**
+ * Freeze the current strategy config into every open position of the bot
+ * that has no snapshot yet. After a switch these trades keep their own exits;
+ * new entries use the new strategy.
+ */
+async function snapshotOpenPositions(
+  env: Env,
+  botId: number,
+  strategyId: number,
+): Promise<number> {
+  const strategy = await env.DB.prepare("SELECT * FROM strategies WHERE id = ?")
+    .bind(strategyId)
+    .first<any>();
+  if (!strategy) return 0;
+  const base = mergeConfig(strategy.params);
+  const { results } = await env.DB.prepare(
+    "SELECT id, exit_config, profile_style FROM positions WHERE bot_id = ? AND status = 'open' AND amount > 0",
+  )
+    .bind(botId)
+    .all<{ id: number; exit_config: string | null; profile_style: string | null }>();
+  let updated = 0;
+  for (const row of results || []) {
+    if (row.exit_config) continue;
+    let config = base;
+    if (base.kind === "profile" || base.kind === "style") {
+      const style =
+        normalizeCoinStyle(row.profile_style) ??
+        (base.kind === "style" ? normalizeCoinStyle(base.style) : null);
+      if (style) config = applyStyle(base, style);
+    }
+    await env.DB.prepare("UPDATE positions SET exit_config = ? WHERE id = ?")
+      .bind(JSON.stringify(config), row.id)
+      .run();
+    updated += 1;
+  }
+  return updated;
 }
 
 interface BotCandidate {
@@ -221,6 +315,7 @@ interface BotCandidate {
 export interface AutoImproveSummary {
   checked: number;
   created: ImprovementView[];
+  applied: Array<{ improvement: ImprovementView; switch: SwitchView }>;
   no_changes: number;
   failed: number;
   skipped: number;
@@ -238,11 +333,16 @@ export async function runAutoImprovements(
   const summary: AutoImproveSummary = {
     checked: 0,
     created: [],
+    applied: [],
     no_changes: 0,
     failed: 0,
     skipped: 0,
     skipped_budget: 0,
   };
+
+  // Judge earlier automatic switches first: it needs no network and should
+  // archive/roll back even when no new review is due.
+  await evaluateAutoSwitches(env);
 
   const bots = options.botId
     ? await env.DB.prepare(
@@ -321,9 +421,19 @@ export async function runAutoImprovements(
         resultOwner: { strategyId: null, botId: bot.id },
       });
       const analysisId = result.analysis?.id ?? null;
-      const changes = result.suggestion?.changes ?? [];
+      const proposedChanges = result.suggestion?.changes ?? [];
+      const validation = validateAutoChanges(proposedChanges, result.facts || []);
+      const changes = validation.accepted;
+      const rejectedNote = validation.rejected.length
+        ? `Отклонено проверкой фактов: ${validation.rejected
+            .map((item) => `${item.change.path} — ${item.reason}`)
+            .join("; ")}`.slice(0, 500)
+        : null;
 
       if (!changes.length) {
+        const note = rejectedNote
+          ? `ИИ предложил изменения, но все отклонены: ${rejectedNote}`
+          : "ИИ не предложил изменений числовых параметров";
         await env.DB.prepare(
           `UPDATE strategy_improvements
               SET status = 'no_changes', analysis_id = ?, summary = ?, changes = ?, note = ?
@@ -333,7 +443,7 @@ export async function runAutoImprovements(
             analysisId,
             result.analysis?.summary ?? null,
             JSON.stringify([]),
-            "ИИ не предложил изменений числовых параметров",
+            note.slice(0, 1000),
             improvementId,
           )
           .run();
@@ -341,7 +451,7 @@ export async function runAutoImprovements(
         await logEvent(
           env,
           "info",
-          `Автоулучшение бота «${bot.name}»: ИИ не предложил изменений параметров (закрыто ${closedSince}, убытков ${lossesSince})`,
+          `Автоулучшение бота «${bot.name}»: ${note}`.slice(0, 500),
           bot.id,
         );
         continue;
@@ -389,6 +499,13 @@ export async function runAutoImprovements(
         cloneName,
       );
 
+      const improvementNote = [
+        `Закрыто с прошлого разбора: ${closedSince}, убыточных: ${lossesSince}`,
+        rejectedNote,
+      ]
+        .filter(Boolean)
+        .join(" · ")
+        .slice(0, 1000);
       await env.DB.prepare(
         `UPDATE strategy_improvements
             SET clone_strategy_id = ?, analysis_id = ?, status = 'proposed', summary = ?, changes = ?, note = ?
@@ -399,7 +516,7 @@ export async function runAutoImprovements(
           analysisId,
           result.analysis?.summary ?? null,
           JSON.stringify(changes),
-          `Закрыто с прошлого разбора: ${closedSince}, убыточных: ${lossesSince}`,
+          improvementNote,
           improvementId,
         )
         .run();
@@ -441,8 +558,24 @@ export async function runAutoImprovements(
         `Автоулучшение бота «${bot.name}»: создана копия «${cloneName}» (${changeSummary})`,
         bot.id,
       );
-      const view = await getImprovement(env, improvementId);
-      if (view) summary.created.push(view);
+
+      // Apply automatically: open positions already have their exit_config
+      // snapshot, so the switch is safe while they are live.
+      try {
+        const applied = await applyImprovementSwitch(env, improvementId);
+        summary.created.push(applied.improvement);
+        summary.applied.push(applied);
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        await logEvent(
+          env,
+          "warning",
+          `Автоулучшение бота «${bot.name}»: копия создана, но автопереключение не удалось: ${message}`.slice(0, 500),
+          bot.id,
+        );
+        const view = await getImprovement(env, improvementId);
+        if (view) summary.created.push(view);
+      }
     } catch (cause) {
       const message = cause instanceof Error ? cause.message : String(cause);
       await env.DB.prepare(
@@ -460,6 +593,130 @@ export async function runAutoImprovements(
     }
   }
   return summary;
+}
+
+interface ClosedTradeStats {
+  count: number;
+  total: number;
+  avg: number;
+}
+
+async function closedTradeStats(
+  env: Env,
+  botId: number,
+  period: { before?: string; after?: string },
+  limit = 100,
+): Promise<ClosedTradeStats> {
+  const clauses = ["s.side = 'sell'", "COALESCE(eb.bot_id, s.bot_id) = ?"];
+  const binds: unknown[] = [botId];
+  if (period.before) {
+    clauses.push("COALESCE(s.closed_at, s.created_at) <= ?");
+    binds.push(period.before);
+  }
+  if (period.after) {
+    clauses.push("COALESCE(s.closed_at, s.created_at) > ?");
+    binds.push(period.after);
+  }
+  const { results } = await env.DB.prepare(
+    `SELECT COALESCE(s.net_pnl, s.pnl, 0) AS net
+       FROM trades s
+       LEFT JOIN trades eb ON eb.id = s.entry_trade_id
+      WHERE ${clauses.join(" AND ")}
+      ORDER BY s.id DESC LIMIT ?`,
+  )
+    .bind(...binds, limit)
+    .all<{ net: number }>();
+  const rows = results || [];
+  const total = rows.reduce((sum, row) => sum + Number(row.net || 0), 0);
+  const count = rows.length;
+  return { count, total, avg: count ? total / count : 0 };
+}
+
+async function archiveStrategy(env: Env, strategyId: number): Promise<void> {
+  await env.DB.prepare(
+    "UPDATE strategies SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+  )
+    .bind(strategyId)
+    .run();
+}
+
+/**
+ * Evaluate automatic strategy switches once the clone has enough closed trades.
+ * Better than the previous strategy -> soft-archive the previous one; worse or
+ * not profitable -> automatic rollback and archive the failed clone.
+ */
+export async function evaluateAutoSwitches(env: Env): Promise<{
+  evaluated: Array<{ switch_id: number; verdict: "kept" | "rolled_back"; reason: string }>;
+}> {
+  const evaluated: Array<{ switch_id: number; verdict: "kept" | "rolled_back"; reason: string }> = [];
+  const { results } = await env.DB.prepare(
+    `SELECT w.id, w.bot_id, w.from_strategy_id, w.to_strategy_id, w.improvement_id, w.created_at,
+            b.name AS bot_name, b.strategy_id AS current_strategy_id
+       FROM bot_strategy_switches w
+       JOIN bots b ON b.id = w.bot_id
+      WHERE w.source = 'auto_improvement'
+        AND w.reverted_at IS NULL
+        AND w.evaluated_at IS NULL
+        AND w.from_strategy_id IS NOT NULL
+      ORDER BY w.id`,
+  ).all<any>();
+
+  for (const row of results || []) {
+    const switchId = Number(row.id);
+    const botId = Number(row.bot_id);
+    if (Number(row.current_strategy_id) !== Number(row.to_strategy_id)) {
+      // The bot already moved elsewhere — nothing to judge.
+      await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(switchId)
+        .run();
+      continue;
+    }
+    const after = await closedTradeStats(env, botId, { after: String(row.created_at) }, 100);
+    if (after.count < AUTO_EVAL_MIN_TRADES) continue;
+    const before = await closedTradeStats(env, botId, { before: String(row.created_at) }, 100);
+    const improved = after.total > 0 && after.avg > before.avg;
+    const reason =
+      `новая: ${after.count} сделок, net ${after.total.toFixed(2)} USDT (средняя ${after.avg.toFixed(2)}), ` +
+      `прежняя: ${before.count} сделок, net ${before.total.toFixed(2)} USDT (средняя ${before.avg.toFixed(2)})`;
+
+    if (improved) {
+      await archiveStrategy(env, Number(row.from_strategy_id));
+      await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(switchId)
+        .run();
+      await logEvent(
+        env,
+        "info",
+        `Автоулучшение бота «${row.bot_name || botId}» подтверждено: ${reason}. Прежняя стратегия #${row.from_strategy_id} скрыта в архив`,
+        botId,
+      );
+      evaluated.push({ switch_id: switchId, verdict: "kept", reason });
+    } else {
+      try {
+        await rollbackSwitch(env, switchId);
+        await archiveStrategy(env, Number(row.to_strategy_id));
+        await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
+          .bind(switchId)
+          .run();
+        await logEvent(
+          env,
+          "warning",
+          `Автоулучшение бота «${row.bot_name || botId}» не лучше прежней: ${reason}. Авто-откат на стратегию #${row.from_strategy_id}, копия #${row.to_strategy_id} скрыта в архив`,
+          botId,
+        );
+        evaluated.push({ switch_id: switchId, verdict: "rolled_back", reason });
+      } catch (cause) {
+        const message = cause instanceof Error ? cause.message : String(cause);
+        await logEvent(
+          env,
+          "warning",
+          `Авто-откат улучшения #${switchId} не удался: ${message}`.slice(0, 500),
+          botId,
+        );
+      }
+    }
+  }
+  return { evaluated };
 }
 
 export async function applyImprovementSwitch(
@@ -489,13 +746,8 @@ export async function applyImprovementSwitch(
     throw new ImprovementError("Улучшенная стратегия в черновике — активируйте её перед переключением", 409);
   }
 
-  const open = await openPositionCount(env, bot.id);
-  if (open > 0) {
-    throw new ImprovementError(
-      `У бота «${bot.name}» открыто позиций: ${open}. Переключение стратегии доступно после их закрытия — текущая стратегия продолжит ими управлять.`,
-      409,
-    );
-  }
+  // Freeze the old strategy into open positions without a snapshot yet.
+  await snapshotOpenPositions(env, bot.id, improvement.source_strategy_id);
 
   const updatedBot = await env.DB.prepare(
     `UPDATE bots SET strategy_id = ?, updated_at = CURRENT_TIMESTAMP
@@ -612,13 +864,8 @@ export async function rollbackSwitch(
     throw new ImprovementError("Прежняя стратегия в черновике — активируйте её перед возвратом", 409);
   }
 
-  const open = await openPositionCount(env, bot.id);
-  if (open > 0) {
-    throw new ImprovementError(
-      `У бота «${bot.name}» открыто позиций: ${open}. Возврат стратегии доступен после их закрытия — текущая стратегия продолжит ими управлять.`,
-      409,
-    );
-  }
+  // Freeze the current strategy into open positions so they keep their exits.
+  await snapshotOpenPositions(env, bot.id, original.to_strategy_id);
 
   const updatedBot = await env.DB.prepare(
     `UPDATE bots SET strategy_id = ?, updated_at = CURRENT_TIMESTAMP

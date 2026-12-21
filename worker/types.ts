@@ -5,6 +5,7 @@ export interface Env {
   DRY_RUN: string;
   GROQ_API_KEY: string;
   GROQ_MODEL: string;
+  GROQ_FALLBACK_MODELS?: string;
   TELEGRAM_BOT_TOKEN: string;
   ENCRYPTION_KEY: string;
   ALLOWED_EXCHANGES: string;

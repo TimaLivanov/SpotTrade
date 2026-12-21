@@ -4,10 +4,28 @@ import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import type { NewsDigest } from "./news";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
+const FALLBACK_MODELS = ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"];
 
 interface Message {
   role: "system" | "user" | "assistant";
   content: string;
+}
+
+function groqModels(env: Env): string[] {
+  const primary = env.GROQ_MODEL || "openai/gpt-oss-120b";
+  const configured = env.GROQ_FALLBACK_MODELS
+    ? env.GROQ_FALLBACK_MODELS.split(",").map((m) => m.trim()).filter(Boolean)
+    : FALLBACK_MODELS;
+  return Array.from(new Set([primary, ...configured])).slice(0, 3);
+}
+
+function retryableModelError(status: number, message: string): boolean {
+  return (
+    status === 429 ||
+    status === 404 ||
+    status >= 500 ||
+    /rate limit|quota|decommission|does not exist|model/i.test(message)
+  );
 }
 
 export async function groqChat(
@@ -16,29 +34,63 @@ export async function groqChat(
   options: { json?: boolean; temperature?: number; maxTokens?: number } = {},
 ): Promise<string> {
   if (!env.GROQ_API_KEY) throw new Error("GROQ_API_KEY не настроен");
-  noteSubrequests(1);
-  const response = await fetch(GROQ_URL, {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${env.GROQ_API_KEY}`,
-      "Content-Type": "application/json",
-    },
-    body: JSON.stringify({
-      model: env.GROQ_MODEL || "openai/gpt-oss-120b",
-      messages,
-      temperature: options.temperature ?? 0.3,
-      max_tokens: options.maxTokens ?? 900,
-      reasoning_effort: "low",
-      ...(options.json ? { response_format: { type: "json_object" } } : {}),
-    }),
-  });
-  const data = (await response.json()) as any;
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `Groq HTTP ${response.status}`);
+  const models = groqModels(env);
+  let lastError: Error | null = null;
+
+  for (let index = 0; index < models.length; index += 1) {
+    const model = models[index];
+    noteSubrequests(1);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    let response: Response;
+    let data: any = null;
+    try {
+      response = await fetch(GROQ_URL, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${env.GROQ_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: options.temperature ?? 0.3,
+          max_tokens: options.maxTokens ?? 900,
+          ...(model.includes("gpt-oss") ? { reasoning_effort: "low" } : {}),
+          ...(options.json ? { response_format: { type: "json_object" } } : {}),
+        }),
+      });
+      data = await response.json().catch(() => null);
+    } catch (cause) {
+      lastError = new Error(
+        cause instanceof Error && cause.name === "AbortError"
+          ? "Groq не ответил за 20 секунд"
+          : cause instanceof Error
+            ? cause.message
+            : String(cause),
+      );
+      if (index < models.length - 1) continue;
+      throw lastError;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!response.ok) {
+      const message = data?.error?.message || `Groq HTTP ${response.status}`;
+      lastError = new Error(message);
+      if (index < models.length - 1 && retryableModelError(response.status, message)) continue;
+      throw lastError;
+    }
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) {
+      lastError = new Error("Groq вернул пустой ответ");
+      if (index < models.length - 1) continue;
+      throw lastError;
+    }
+    return content as string;
   }
-  const content = data?.choices?.[0]?.message?.content;
-  if (!content) throw new Error("Groq вернул пустой ответ");
-  return content as string;
+  throw lastError ?? new Error("Groq недоступен");
 }
 
 /**
@@ -74,6 +126,18 @@ export interface AiVerdict {
   flags?: string[];
   /** Setup quality 0…1 as the model sees it, independent of the red flags. */
   quality?: number;
+}
+
+const VERDICT_CACHE_TTL_MS = 10 * 60_000;
+const verdictCache = new Map<string, { at: number; verdict: AiVerdict }>();
+
+function hashString(value: string): string {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return `${value.length}:${(hash >>> 0).toString(16)}`;
 }
 
 /** The model's own track record, so it can calibrate instead of guessing. */
@@ -118,13 +182,13 @@ export interface SignalContext {
 }
 
 const RED_FLAGS = [
-  "chasing — цена ушла > 3 % ВЫШЕ быстрой EMA (ema_distance_pct > +3) или стоит у 24-барного максимума (range_position ≥ 0.95): вход после движения. Цена НИЖЕ EMA — это не chasing",
-  "falling_knife — падение ускоряется (RSI падает, 3+ красных свечи подряд, цена ниже обеих EMA): покупка против импульса",
-  "no_trend — быстрая EMA ниже медленной и нет признаков разворота (RSI < 45, MACD отрицательный): сетап против тренда",
-  "exhaustion — RSI > 72 или цена у верхней полосы Боллинджера после резкого роста: покупка на пике",
-  "volume_dry — объём ниже среднего при росте цены: движение без участия покупателей",
+  "chasing — цена >3 % ВЫШЕ быстрой EMA или у 24-барного максимума (range_position ≥ 0.95). Цена ниже EMA — не chasing",
+  "falling_knife — падение ускоряется (RSI падает, 3+ красных свечи, цена ниже обеих EMA)",
+  "no_trend — быстрая EMA ниже медленной без разворота (RSI < 45, MACD < 0)",
+  "exhaustion — RSI > 72 или верхняя полоса Боллинджера после резкого роста",
+  "volume_dry — объём ниже среднего при росте цены",
   "bad_rr — стоп дальше тейка (награда/риск < 1) или стоп внутри шума (< 0.5 ATR)",
-  "news_risk — в переданном новостном фоне есть явное негативное событие по этой монете или рынку (не использовать без такого события)",
+  "news_risk — в новостном фоне есть явное негативное событие по монете/рынку",
   "lesson — сетап нарушает урок из списка",
 ] as const;
 
@@ -263,34 +327,38 @@ export async function aiConfirmSignal(
     {
       role: "system",
       content:
-        "Ты риск-аналитик спотового крипто-бота (только спот, без плеча и шортов). Техническая стратегия уже нашла сетап по индикаторам — " +
-        "твоя работа НЕ предсказать цену и НЕ пересчитать индикаторы, а найти КОНКРЕТНУЮ причину, по которой в этот сетап нельзя входить. " +
-        "Нет такой причины — одобряй. Сомнение без конкретного флага — не причина для отказа.\n\n" +
-        "КРАСНЫЕ ФЛАГИ (единственные допустимые причины для hold):\n" +
+        "Ты риск-аналитик спотового крипто-бота (только спот, без плеча и шортов). Стратегия уже нашла сетап — " +
+        "найди КОНКРЕТНУЮ причину, по которой в него нельзя входить. Нет такой причины — одобряй; сомнение без флага не причина для отказа.\n\n" +
+        "КРАСНЫЕ ФЛАГИ (единственные причины для hold):\n" +
         RED_FLAGS.map((f, i) => `${i + 1}. ${f}`).join("\n") +
-        (isAdaptiveEngine(config) ? "\nДля этой стратегии (AdaptiveTrend) флаг volume_dry не применять." : "") +
+        (isAdaptiveEngine(config) ? "\nДля AdaptiveTrend volume_dry не применять." : "") +
         "\n\nШКАЛА action:\n" +
-        "• buy — флагов нет, либо есть слабый (один, не lesson/bad_rr), который перевешивается остальным. confidence = качество сетапа 0.5…0.85.\n" +
-        "• hold — есть хотя бы один явный флаг из списка. confidence = насколько флаг серьёзен 0.5…0.85. В reason назови флаг и число, которое его подтверждает.\n" +
-        "• sell — только если сетап прямо противоположный (сигнал на покупку при явном развороте вниз на старшем ТФ). Редко.\n\n" +
-        "Правила: опирайся на числа из контекста, не выдумывай. reason — одно-два предложения на русском с конкретными числами. " +
-        "Уверенность не выше 0.85. Верни СТРОГО один JSON-объект без текста до и после, без переносов строк внутри значений:\n" +
+        "• buy — флагов нет или один слабый (не lesson/bad_rr); confidence = качество сетапа 0.5…0.85.\n" +
+        "• hold — есть явный флаг; confidence = его серьёзность 0.5…0.85; в reason назови флаг и число.\n" +
+        "• sell — только при явном развороте вниз на старшем ТФ. Редко.\n\n" +
+        "Опирайся на числа из контекста, не выдумывай. reason — 1–2 предложения на русском с числами. " +
+        "Верни СТРОГО один JSON без текста вокруг:\n" +
         '{"action":"buy"|"hold"|"sell","confidence":0.0-0.85,"quality":0.0-1.0,"flags":["имя_флага"],"reason":"…"}' +
         lessonBlock + trackBlock + higherBlock + positionsBlock + newsBlock,
     },
     { role: "user", content: JSON.stringify({ setup: features, market: context?.market ?? null }) },
   ];
+  const cacheKey = hashString(JSON.stringify(messages));
+  const cached = verdictCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < VERDICT_CACHE_TTL_MS) {
+    return { ...cached.verdict };
+  }
   try {
     let content: string;
     try {
-      content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 400 });
+      content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 320 });
     } catch (first) {
       // Groq rejects a reply it cannot parse as JSON ("Failed to generate
       // JSON") before we ever see it. One retry in plain text mode, where we
       // extract the object ourselves, recovers most of those.
       const msg = first instanceof Error ? first.message : String(first);
       if (!/json/i.test(msg)) throw first;
-      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 400 });
+      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 320 });
     }
     const parsed = parseJsonObject<any>(content);
     if (!parsed) throw new Error("ИИ вернул ответ без JSON");
@@ -309,7 +377,7 @@ export async function aiConfirmSignal(
     }
     const lessonMatch = reason.match(/урок\s*№?\s*(\d+)/i);
     const lessonIndex = lessonMatch ? Number(lessonMatch[1]) : null;
-    return {
+    const verdict: AiVerdict = {
       action: action as AiVerdict["action"],
       confidence,
       reason,
@@ -318,6 +386,14 @@ export async function aiConfirmSignal(
       flags,
       quality,
     };
+    if (verdictCache.size >= 100) {
+      const cutoff = Date.now() - VERDICT_CACHE_TTL_MS;
+      for (const [key, entry] of verdictCache) {
+        if (entry.at < cutoff) verdictCache.delete(key);
+      }
+    }
+    verdictCache.set(cacheKey, { at: Date.now(), verdict });
+    return { ...verdict };
   } catch (error) {
     return {
       action: "hold",

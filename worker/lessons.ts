@@ -607,10 +607,14 @@ export async function botStats(
 const BOT_REVIEW_SYSTEM =
   "Ты — наставник по спотовой алготрейдинговой стратегии (только спот: без плеча, маржи, фьючерсов и шортов). " +
   "Тебе дают статистику бота и его последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, " +
-  "MFE/MAE, причина выхода, сигнал и вердикт ИИ при входе. " +
+  "MFE/MAE, post_exit (что было с ценой 24 ч ПОСЛЕ выхода), причина выхода, сигнал и вердикт ИИ при входе. " +
   "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки (минимум в двух сделках) и превратить их в (1) уроки — короткие правила, которые " +
   "ИИ-фильтр будет проверять перед каждым входом, и (2) предложения по изменению числовых параметров стратегии. " +
   "Опирайся только на переданные числа; не выдумывай. Если повторяющейся ошибки нет — так и скажи, верни пустые списки. " +
+  "ПРОВЕРКА ФАКТАМИ (обязательно): не называй стоп «слишком тесным» и не предлагай увеличивать стоп/initialStopMult/stopLossPct, " +
+  "если в post_exit_returned_to_entry у большинства убыточных сделок false или post_exit_max_pct ниже 0: после выхода цена " +
+  "не вернулась к входу и более широкий стоп только увеличил бы убыток. Если post_exit_bars=0 (данных после выхода нет) — " +
+  "не делай выводов о тесноте стопа вообще. Проверяй MFE: если mfe_pct мал, проблема во входе (плохой сетап), а не в стопе." +
   "Уроки формулируй как проверяемое условие на языке данных, которые фильтр видит в сетапе (цена, EMA, RSI, MACD, полосы Боллинджера, " +
   "ATR, объём, расстояние до стопа/тейка, score). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
   "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов. " +
@@ -625,6 +629,16 @@ const BOT_REVIEW_SYSTEM =
   '  "suggestions": [{"path": "exit.stopLossPct", "to": 3.5, "reason": "почему, с числами", "trade_ids": [..]}]\n' +
   "}";
 
+export interface AnalysisFact {
+  trade_id: number;
+  symbol: string;
+  mfe_pct: number | null;
+  mae_pct: number | null;
+  post_exit_returned_to_entry: boolean | null;
+  post_exit_max_pct: number | null;
+  post_exit_bars: number;
+}
+
 export interface BotAnalysisResult {
   analysis: BotAnalysis;
   lessons: LessonRow[];
@@ -632,6 +646,7 @@ export interface BotAnalysisResult {
   stats: BotStats;
   losers: LosingTrade[];
   trades_used: Array<{ id: number; symbol: string; net: number; closed_at: string; candles: number }>;
+  facts: AnalysisFact[];
   cached: boolean;
   min_closed_trades: number;
   min_losing_trades: number;
@@ -713,6 +728,7 @@ export async function analyzeBot(
   // Context per trade (reuses the single-trade review builder).
   const trades: Array<Record<string, unknown>> = [];
   const tradesUsed: BotAnalysisResult["trades_used"] = [];
+  const facts: AnalysisFact[] = [];
   for (const loser of picked) {
     const loaded = await loadClosedTrade(env, loser.id);
     if (!loaded) continue;
@@ -727,6 +743,17 @@ export async function analyzeBot(
       candles_note: context.candles_note || undefined,
     });
     tradesUsed.push({ id: loser.id, symbol: loser.symbol, net: loser.net, closed_at: loser.closed_at, candles: context.candles_count });
+    const ex = (context.excursions || {}) as Record<string, unknown>;
+    facts.push({
+      trade_id: loser.id,
+      symbol: loser.symbol,
+      mfe_pct: ex.mfe_pct == null ? null : Number(ex.mfe_pct),
+      mae_pct: ex.mae_pct == null ? null : Number(ex.mae_pct),
+      post_exit_returned_to_entry:
+        ex.post_exit_returned_to_entry == null ? null : Boolean(ex.post_exit_returned_to_entry),
+      post_exit_max_pct: ex.post_exit_max_pct == null ? null : Number(ex.post_exit_max_pct),
+      post_exit_bars: Number(ex.post_exit_bars || 0),
+    });
   }
   if (!trades.length) throw new Error("Не удалось загрузить данные сделок");
 
@@ -755,6 +782,7 @@ export async function analyzeBot(
     notes: [
       "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
       "Движок проверяет стоп-лосс раз в минуту, поэтому выход на 0–1 % хуже стопа — нормальное проскальзывание, а не ошибка.",
+      "post_exit_* в excursions — движение цены за 24 ч после выхода: если post_exit_returned_to_entry=false, расширение стопа увеличило бы убыток.",
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
@@ -839,6 +867,7 @@ export async function analyzeBot(
     stats,
     losers,
     trades_used: tradesUsed,
+    facts,
     cached: false,
     min_closed_trades: MIN_CLOSED_TRADES,
     min_losing_trades: MIN_LOSING_TRADES,

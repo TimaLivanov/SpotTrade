@@ -171,11 +171,26 @@ function excursions(
   if (!inTrade.length || !entry) return null;
   const maxHigh = Math.max(...inTrade.map((c) => c.high));
   const minLow = Math.min(...inTrade.map((c) => c.low));
+  // What the price did AFTER the exit (next 24 h). Without this the model
+  // called every stop-out a "too tight stop", even when the coin kept falling:
+  // a wider stop would only have lost more.
+  const postBars = exitTime
+    ? candles.filter((c) => {
+        const t = c.ts / 1000;
+        return t >= exitTime && t <= exitTime + 24 * 3600;
+      })
+    : [];
+  const postHigh = postBars.length ? Math.max(...postBars.map((c) => c.high)) : null;
+  const postLow = postBars.length ? Math.min(...postBars.map((c) => c.low)) : null;
   return {
     mfe_pct: round(((maxHigh - entry) / entry) * 100, 2),
     mae_pct: round(((minLow - entry) / entry) * 100, 2),
     max_high: round(maxHigh, 6),
     min_low: round(minLow, 6),
+    post_exit_bars: postBars.length,
+    post_exit_max_pct: postHigh !== null ? round(((postHigh - entry) / entry) * 100, 2) : null,
+    post_exit_min_pct: postLow !== null ? round(((postLow - entry) / entry) * 100, 2) : null,
+    post_exit_returned_to_entry: postHigh !== null ? postHigh >= entry : null,
   };
 }
 
@@ -320,7 +335,8 @@ export async function buildReviewContext(
   const bar = barSec[timeframe] ?? 3600;
   const preBars = Math.min(120, Math.max(24, Math.floor((24 * 3600) / bar)));
   const tradeBars = durationSec ? Math.ceil(durationSec / bar) + 2 : 24;
-  const limit = Math.min(1000, preBars + tradeBars + 30);
+  const postBars = Math.min(48, Math.ceil((24 * 3600) / bar));
+  const limit = Math.min(1000, preBars + tradeBars + postBars + 10);
 
   let candles: Candle[] = [];
   let fullSeries: Candle[] = [];

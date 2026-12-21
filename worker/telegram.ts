@@ -71,7 +71,7 @@ export async function sendToAdmin(env: Env, text: string, markup?: object): Prom
   await tgSendStrict(env, chatId, text, markup);
 }
 
-/** Telegram card for an automatic improvement with switch/reject buttons. */
+/** Telegram card for an automatic improvement: applied automatically or awaiting a manual decision. */
 export async function sendImprovementProposal(env: Env, improvement: ImprovementView): Promise<boolean> {
   const changesText = improvement.changes.length
     ? improvement.changes
@@ -83,28 +83,50 @@ export async function sendImprovementProposal(env: Env, improvement: Improvement
         )
         .join("\n")
     : "—";
-  const positionNote =
-    improvement.open_positions > 0
-      ? `⚠️ Сейчас открыто позиций: ${improvement.open_positions}. Переключение станет доступно после их закрытия — текущая стратегия продолжит ими управлять.`
-      : "Открытых позиций нет. Переключение произойдёт только после вашего подтверждения.";
+  const applied = improvement.status === "switched";
+  let switchId: number | null = null;
+  if (applied) {
+    const row = await env.DB.prepare(
+      "SELECT id FROM bot_strategy_switches WHERE improvement_id = ? AND source = 'auto_improvement' ORDER BY id DESC LIMIT 1",
+    )
+      .bind(improvement.id)
+      .first<{ id: number }>();
+    switchId = row?.id == null ? null : Number(row.id);
+  }
+  const header = applied
+    ? `🧠 <b>Автоулучшение применено автоматически</b>`
+    : `🧠 <b>Автоулучшение стратегии</b>`;
+  const decisionNote = applied
+    ? `Бот сразу переключён на улучшенную стратегию. Открытые позиции сохраняют свои правила выхода (exit_config). ` +
+      `После ${10} закрытых сделок ИИ оценит результат: лучше — прежняя стратегия скроется, хуже — авто-откат.`
+    : improvement.open_positions > 0
+      ? `Открыто позиций: ${improvement.open_positions} — они продолжат торговаться по своим правилам выхода (exit_config).`
+      : "Переключение произойдёт после вашего подтверждения.";
   const text =
-    `🧠 <b>Автоулучшение стратегии</b>\n` +
+    `${header}\n` +
     `Бот: <b>${escapeHtml(improvement.bot_name || `#${improvement.bot_id}`)}</b>\n` +
     `Стратегия: ${escapeHtml(improvement.source_strategy_name || `#${improvement.source_strategy_id}`)} → ` +
     `<b>${escapeHtml(improvement.clone_strategy_name || "улучшенная копия")}</b>\n` +
     `Закрыто с прошлого разбора: ${improvement.closed_since}, убыточных: ${improvement.losses_since}\n\n` +
     (improvement.summary ? `${escapeHtml(improvement.summary)}\n\n` : "") +
     `<b>Изменения параметров:</b>\n${changesText}\n\n` +
-    `${positionNote}\n` +
-    `Оригинальная стратегия не изменена.`;
-  const keyboard = {
-    inline_keyboard: [
-      [
-        { text: "✅ Переключить бота", callback_data: `impr:switch:${improvement.id}` },
-        { text: "❌ Отклонить", callback_data: `impr:reject:${improvement.id}` },
-      ],
-    ],
-  };
+    `${decisionNote}`;
+  const keyboard = applied
+    ? switchId
+      ? {
+          inline_keyboard: [
+            [{ text: "↩️ Вернуть прежнюю стратегию", callback_data: `impr:rollback:${switchId}` }],
+          ],
+        }
+      : undefined
+    : {
+        inline_keyboard: [
+          [
+            { text: "✅ Переключить бота", callback_data: `impr:switch:${improvement.id}` },
+            { text: "❌ Отклонить", callback_data: `impr:reject:${improvement.id}` },
+          ],
+        ],
+      };
   try {
     await sendToAdmin(env, text, keyboard);
     return true;

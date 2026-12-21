@@ -74,6 +74,7 @@ import {
 import { handleUpdate, sendImprovementProposal, tgSendStrict } from "./telegram";
 import {
   applyImprovementSwitch,
+  evaluateAutoSwitches,
   ImprovementError,
   listImprovements,
   listSwitches,
@@ -744,7 +745,9 @@ export default {
       // a token. It returns drafts too: a «Черновик» must stay visible in the
       // UI, otherwise turning a strategy off would make it unrecoverable.
       if (path === "/api/v1/strategies" && method === "GET") {
-        const { results } = await env.DB.prepare("SELECT * FROM strategies ORDER BY id").all<any>();
+        const { results } = await env.DB.prepare(
+          "SELECT * FROM strategies WHERE archived_at IS NULL ORDER BY id",
+        ).all<any>();
         return json(results.map((s) => ({ ...s, params: mergeConfig(s.params) })));
       }
 
@@ -833,6 +836,9 @@ export default {
             .bind(id)
             .first<any>();
           if (!current) return error("Стратегия не найдена", 404);
+          if (current.archived_at) {
+            return error("Стратегия скрыта в архиве — восстановление только через код/SQL", 409);
+          }
 
           const name = body.name !== undefined ? String(body.name).trim() : current.name;
           if (!name) return error("Пустое имя стратегии", 400);
@@ -2742,6 +2748,14 @@ async function scheduledTick(env: Env): Promise<void> {
         const message = cause instanceof Error ? cause.message : String(cause);
         await logEvent(env, "warning", `Новостной фон не обновлён: ${message}`.slice(0, 500), null);
       }
+    }
+    // Judge already-switched auto-improvements (no network requests): after
+    // enough closed trades either archive the old strategy or roll back.
+    try {
+      await evaluateAutoSwitches(env);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      await logEvent(env, "warning", `Оценка автоулучшений не выполнена: ${message}`.slice(0, 500), null);
     }
     // Automatic strategy review: checks its own 10-closed/3-losing/24h gates
     // and only calls the AI when a bot is actually due. It runs in the same

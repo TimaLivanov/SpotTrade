@@ -232,9 +232,9 @@ export async function executeBuy(
           : null;
     const nextTrail = trailing !== null ? (prevTrail > 0 ? Math.max(prevTrail, trailing) : trailing) : existing.trailing_stop;
     await env.DB.prepare(
-      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = COALESCE(profile_style, ?), break_level = COALESCE(break_level, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = COALESCE(profile_style, ?), break_level = COALESCE(break_level, ?), exit_config = COALESCE(exit_config, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, profileStyle ?? null, breakout?.level ?? null, existing.id)
+      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, profileStyle ?? null, breakout?.level ?? null, JSON.stringify(config), existing.id)
       .run();
   } else if (existing) {
     // Reopening a CLOSED row: partial-exit state belongs to the previous trade.
@@ -243,15 +243,15 @@ export async function executeBuy(
     // was closed seconds later at 0 PnL. highest_price is stale for the same
     // reason and would distort the trailing-from-peak level.
     await env.DB.prepare(
-      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, exit_config = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, existing.id)
+      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config), existing.id)
       .run();
   } else {
     await env.DB.prepare(
-      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, profile_style, entry_trade_id, partial_exit_done, highest_price, break_level, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, 'open')",
+      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, profile_style, entry_trade_id, partial_exit_done, highest_price, break_level, exit_config, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 'open')",
     )
-      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null)
+      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config))
       .run();
   }
 

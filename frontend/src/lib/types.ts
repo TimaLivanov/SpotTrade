@@ -217,6 +217,7 @@ export interface Strategy {
   kind: string;
   description: string;
   is_active: number | boolean;
+  archived_at?: string | null;
   params: StrategyConfig;
   created_at?: string;
   updated_at?: string;

@@ -355,6 +355,7 @@ export default function StrategiesPage() {
     }
   }
 
+  const visibleStrategies = strategies.filter((item) => !item.archived_at);
   const pendingImprovements = improvements.filter((item) => item.status === "proposed");
   const historyImprovements = improvements.filter((item) => item.status !== "proposed" && item.status !== "running");
 
@@ -363,7 +364,7 @@ export default function StrategiesPage() {
       <PageHeader
         eyebrow="Стратегии"
         title="Стратегии и версии"
-        description="ИИ сам разбирает результаты, создаёт улучшенную копию стратегии и предлагает переключить бота. Вы только подтверждаете переключение или возвращаете прежнюю стратегию, если что-то пошло не так."
+        description="ИИ сам разбирает результаты, создаёт улучшенную копию стратегии и автоматически переключает на неё бота. Если копия окажется хуже — бот вернётся к прежней стратегии, а если лучше — прежняя скроется в архив."
       />
 
       {notice ? (
@@ -382,7 +383,7 @@ export default function StrategiesPage() {
           <CardHeader
             icon={<Sparkles size={16} />}
             title={`Автоулучшения ждут решения · ${pendingImprovements.length}`}
-            description="Бот закрыл достаточно сделок для автопрогона: ИИ предложил изменения, они применены к копии стратегии. Оригинал не изменён — бот переключится только после подтверждения."
+            description="Бот закрыл достаточно сделок для автопрогона: ИИ предложил изменения, они применены к копии стратегии. Обычно бот переключается автоматически; здесь — предложения, которые не удалось применить сразу."
             action={
               <Button
                 size="sm"
@@ -427,15 +428,9 @@ export default function StrategiesPage() {
                         ))}
                       </ul>
                     ) : null}
-                    {item.open_positions > 0 ? (
-                      <p className="mt-2 text-[11px] text-amber-300">
-                        Открыто позиций: {item.open_positions} — они мешают переключению. Нажмите «Переключить бота», чтобы увидеть список и закрыть их.
-                      </p>
-                    ) : (
-                      <p className="mt-2 text-[11px] text-muted">
-                        Открытых позиций нет. Переключение произойдёт только по кнопке.
-                      </p>
-                    )}
+                    <p className="mt-2 text-[11px] text-muted">
+                      Открытые позиции сохраняют свои правила выхода (exit_config) и не мешают переключению.
+                    </p>
                   </div>
                   <div className="flex flex-wrap gap-2">
                     <Button
@@ -469,7 +464,7 @@ export default function StrategiesPage() {
           <CardHeader
             icon={<ArrowLeftRight size={16} />}
             title="История переключений стратегий"
-            description="Каждое переключение на автоулучшение записывается вместе с прежней стратегией. Пока переключение не отменено и позиций нет, его можно вернуть одной кнопкой."
+            description="Каждое переключение на автоулучшение записывается вместе с прежней стратегией. Пока переключение не отменено, его можно вернуть одной кнопкой — открытые позиции сохранят свои правила выхода."
           />
           <div className="space-y-2 px-5 py-4">
             {switches.slice(0, 12).map((item) => (
@@ -495,11 +490,7 @@ export default function StrategiesPage() {
                     {item.from_strategy_name || `#${item.from_strategy_id ?? "—"}`} →{" "}
                     {item.to_strategy_name || `#${item.to_strategy_id}`}
                   </p>
-                  {item.open_positions > 0 && item.can_rollback ? (
-                    <p className="mt-1 text-[11px] text-amber-300">
-                      Открыто позиций: {item.open_positions} — они мешают возврату. Нажмите «Вернуть прежнюю стратегию», чтобы увидеть список и закрыть их.
-                    </p>
-                  ) : null}
+
                 </div>
                 {item.can_rollback ? (
                   <Button
@@ -562,7 +553,7 @@ export default function StrategiesPage() {
         <Card>
           <div className="px-5 py-8 text-sm text-muted">Загружаю стратегии…</div>
         </Card>
-      ) : strategies.length === 0 ? (
+      ) : visibleStrategies.length === 0 ? (
         <EmptyState
           icon={<Layers size={22} />}
           title="Стратегий пока нет"
@@ -570,7 +561,7 @@ export default function StrategiesPage() {
         />
       ) : (
         <div className="grid gap-4 xl:grid-cols-2">
-          {strategies.map((strategy) => (
+          {visibleStrategies.map((strategy) => (
             <Card key={strategy.id}>
               <CardHeader
                 icon={<Layers size={16} />}

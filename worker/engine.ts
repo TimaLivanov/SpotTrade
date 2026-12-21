@@ -84,6 +84,19 @@ interface OpenPositionRow {
   break_level?: number | null;
   break_below?: number | null;
   break_alerted?: number | null;
+  /** Frozen strategy config of the trade that opened this position. */
+  exit_config?: string | null;
+}
+
+/** Per-position exit config snapshot: a strategy switch must not move an open trade's stop rules. */
+function parseExitConfigSnapshot(text: string | null | undefined): StrategyConfig | null {
+  if (!text) return null;
+  try {
+    const parsed = JSON.parse(text);
+    return parsed && typeof parsed === "object" ? mergeConfig(parsed) : null;
+  } catch {
+    return null;
+  }
 }
 
 function marketKey(exchange: string, symbol: string, timeframe: string): string {
@@ -139,6 +152,7 @@ interface ManagedPosition {
   break_level?: number | null;
   break_below?: number | null;
   break_alerted?: number | null;
+  exit_config?: string | null;
 }
 
 /**
@@ -679,6 +693,23 @@ async function runBot(
   )
     .bind(bot.id)
     .all<{ symbol: string; avg_price: number }>();
+  // Account-level guard: one coin = one position per exchange account, even
+  // across different bots. ENA bought by three bots at once multiplied risk
+  // and burned AI quota for the same setup.
+  const { results: accountOpenRows } = await env.DB.prepare(
+    "SELECT symbol FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
+  )
+    .bind(account.id)
+    .all<{ symbol: string }>();
+  const accountOpenSymbols = new Set(accountOpenRows.map((row) => toCanonicalSymbol(row.symbol)));
+  // A pending user-visible signal from an unavailable AI call expires with the
+  // 15-minute entry window instead of staying «pending» forever.
+  await env.DB.prepare(
+    "UPDATE signals SET status = 'rejected', decision = 'ИИ недоступен — окно входа истекло, вход пропущен' " +
+      "WHERE bot_id = ? AND status = 'pending_ai' AND created_at < datetime('now', '-15 minutes')",
+  )
+    .bind(bot.id)
+    .run();
   const openPositions = openRows.map((p) => {
     const last = market.get(marketKey(account.exchange, p.symbol, ENTRY_TIMEFRAME));
     const price = last?.[last.length - 1]?.close;
@@ -738,16 +769,19 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted, exit_config FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol, bot.id)
         .first<ManagedPosition>();
 
       if (position) {
-        // Exit config follows the style the position was opened with; a daily
-        // reclassification must not change the trail of an already open trade.
+        // Exit config follows the strategy the position was opened with; a
+        // strategy switch or daily reclassification must not change the trail
+        // of an already open trade.
         const positionStyle = normalizeCoinStyle(position.profile_style) ?? fixedStyle ?? profileStyle;
-        const exitConfig = positionStyle ? applyStyle(config, positionStyle) : config;
+        const exitConfig =
+          parseExitConfigSnapshot(position.exit_config) ??
+          (positionStyle ? applyStyle(config, positionStyle) : config);
         // Only recently closed bars (and the forming one) may trigger an exit:
         // stale bars after a downtime must not sell at an old price.
         const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
@@ -842,7 +876,7 @@ async function runBot(
         // Exits (SL/TP) stay active even when new entries are disabled:
         // protecting capital comes first. Classic doubleExit is handled here:
         // first target = partial fill + breakeven/ATR trailing on the runner.
-        const handled = await runClassicPosition(env, bot, account, { ...position, symbol }, config, candles, window, dryRun);
+        const handled = await runClassicPosition(env, bot, account, { ...position, symbol }, exitConfig, candles, window, dryRun);
         if (handled.traded) result.trades += 1;
         if (handled.error) {
           await logEvent(env, "error", `Не удалось продать ${symbol}: ${handled.error}`, bot.id);
@@ -850,6 +884,9 @@ async function runBot(
         continue;
       }
 
+      // Account-level duplicate guard: another bot on this account already
+      // holds the coin — the setup is the same risk, skip it before AI/orders.
+      if (accountOpenSymbols.has(symbol)) continue;
       // A coin whose profile says "avoid" is not entered: the money waits for a
       // coin that is not falling. An open position above was still managed.
       if (config.kind === "profile" && profileStyle === "avoid") continue;
@@ -898,9 +935,17 @@ async function runBot(
       }
       const sizeFactor = adaptive ? Number(evaluation.signal.size_factor ?? 1) : 1;
 
+      const pending = await env.DB.prepare(
+        "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND created_at >= datetime('now', ?) " +
+          "AND (status = 'pending_ai' OR (status = 'rejected' AND (reason LIKE 'ИИ недоступен%' OR reason LIKE 'ИИ пропущен%'))) " +
+          "ORDER BY id DESC LIMIT 1",
+      )
+        .bind(bot.id, symbol, `-${windowMinutes} minutes`)
+        .first<{ id: number }>();
       const recent = await env.DB.prepare(
         "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND created_at >= datetime('now', ?) " +
-          "AND NOT (status = 'rejected' AND reason LIKE 'Пропущен: цена ушла%') LIMIT 1",
+          "AND status != 'pending_ai' " +
+          "AND NOT (status = 'rejected' AND (reason LIKE 'Пропущен: цена ушла%' OR reason LIKE 'ИИ недоступен%' OR reason LIKE 'ИИ пропущен%')) LIMIT 1",
       )
         .bind(bot.id, symbol, `-${windowMinutes} minutes`)
         .first<{ id: number }>();
@@ -932,15 +977,51 @@ async function runBot(
       const blocking = config.ai.confirm !== false;
       if (!ai.available) {
         // Fail closed: a rate-limited / skipped AI call is not a green light.
-        // Approving those entries turned the filter off exactly in the 4h-close
-        // bursts, when several bots signal at once (16 of 23 closed positions
-        // had no AI verdict and lost $30.50 while AI-approved ones stayed positive).
+        // The setup is kept as pending_ai and retried every minute while the
+        // 15-minute entry window is open, instead of burning the whole window.
         if (blocking) {
-          status = "rejected";
-          rejection = `ИИ недоступен — вход пропущен: ${ai.reason}`;
-        } else {
-          status = "approved";
+          const pendingReason = `ИИ недоступен — повтор в окне 15 мин: ${ai.reason}`.slice(0, 1000);
+          if (pending?.id) {
+            await env.DB.prepare(
+              "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, " +
+                "ai_action = 'hold', ai_confidence = 0, ai_reason = ?, decision = ?, status = 'pending_ai' WHERE id = ?",
+            )
+              .bind(
+                bot.strategy_id,
+                signal.entry,
+                signal.stop_loss,
+                signal.take_profit,
+                signal.confidence,
+                signal.reason.slice(0, 1000),
+                ai.reason.slice(0, 500),
+                pendingReason,
+                pending.id,
+              )
+              .run();
+          } else {
+            await env.DB.prepare(
+              "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason, decision) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_ai', 'hold', 0, ?, ?)",
+            )
+              .bind(
+                bot.id,
+                bot.strategy_id,
+                symbol,
+                signal.side,
+                signal.entry,
+                signal.stop_loss,
+                signal.take_profit,
+                signal.confidence,
+                signal.reason.slice(0, 1000),
+                ai.reason.slice(0, 500),
+                pendingReason,
+              )
+              .run();
+            await logEvent(env, "warning", `ИИ недоступен для ${symbol} — сигнал отложен до повтора в окне 15 мин: ${ai.reason}`.slice(0, 500), bot.id);
+          }
+          continue;
         }
+        status = "approved";
       } else if (blocking && ai.action === "hold" && ai.confidence >= config.ai.minConfidence) {
         // The model found a named red flag it is confident about. A hold with
         // low confidence is a shrug, not a veto: the setup goes through.
@@ -960,27 +1041,49 @@ async function runBot(
       }
 
       // Record the signal BEFORE the order so the trade can point back at it
-      // (trades.signal_id). The status is refined below once risk and the
-      // exchange have had their say.
-      const signalId = await env.DB.prepare(
-        "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?) RETURNING id",
-      )
-        .bind(
-          bot.id,
-          bot.strategy_id,
-          symbol,
-          signal.side,
-          signal.entry,
-          signal.stop_loss,
-          signal.take_profit,
-          signal.confidence,
-          signal.reason.slice(0, 1000),
-          verdict?.action ?? null,
-          verdict ? Math.round(verdict.confidence * 100) / 100 : null,
-          verdict?.reason?.slice(0, 500) ?? null,
+      // (trades.signal_id). A pending_ai row from an earlier failed attempt is
+      // reused, so retries never spam duplicate signal rows.
+      let rowId: number | null = null;
+      if (pending?.id) {
+        await env.DB.prepare(
+          "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, " +
+            "status = 'approved', ai_action = ?, ai_confidence = ?, ai_reason = ?, trade_id = NULL WHERE id = ?",
         )
-        .first<{ id: number }>();
-      const rowId = signalId?.id ?? null;
+          .bind(
+            bot.strategy_id,
+            signal.entry,
+            signal.stop_loss,
+            signal.take_profit,
+            signal.confidence,
+            signal.reason.slice(0, 1000),
+            verdict?.action ?? null,
+            verdict ? Math.round(verdict.confidence * 100) / 100 : null,
+            verdict?.reason?.slice(0, 500) ?? null,
+            pending.id,
+          )
+          .run();
+        rowId = pending.id;
+      } else {
+        const signalId = await env.DB.prepare(
+          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?) RETURNING id",
+        )
+          .bind(
+            bot.id,
+            bot.strategy_id,
+            symbol,
+            signal.side,
+            signal.entry,
+            signal.stop_loss,
+            signal.take_profit,
+            signal.confidence,
+            signal.reason.slice(0, 1000),
+            verdict?.action ?? null,
+            verdict ? Math.round(verdict.confidence * 100) / 100 : null,
+            verdict?.reason?.slice(0, 500) ?? null,
+          )
+          .first<{ id: number }>();
+        rowId = signalId?.id ?? null;
+      }
 
       let tradeId: number | null = null;
       if (status === "approved" && enabled) {
@@ -1125,7 +1228,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted, exit_config
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -1181,11 +1284,14 @@ async function protectOpenPositions(
     // An AdaptiveTrend position is managed on 1h (its trailing stop ratchets
     // on completed 4h bars), so it always asks for 1h.
     const ownerConfig = position.bot_id ? botConfigs.get(position.bot_id) : undefined;
-    const ownerAdaptive = ownerConfig ? isAdaptiveEngine(ownerConfig) : false;
+    const snapshotExitConfig = parseExitConfigSnapshot(position.exit_config);
+    const ownerConfigResolved = ownerConfig ?? snapshotExitConfig ?? undefined;
+    const ownerAdaptive = ownerConfigResolved ? isAdaptiveEngine(ownerConfigResolved) : false;
     const ownerStyle =
       normalizeCoinStyle(position.profile_style) ??
       (ownerConfig?.kind === "style" ? normalizeCoinStyle(ownerConfig.style) : null);
-    const ownerExitConfig = ownerConfig && ownerStyle ? applyStyle(ownerConfig, ownerStyle) : ownerConfig;
+    const ownerExitConfig =
+      snapshotExitConfig ?? (ownerConfig && ownerStyle ? applyStyle(ownerConfig, ownerStyle) : ownerConfig);
     let timeframe = ownerAdaptive ? ENTRY_TIMEFRAME : "5m";
     let candles: Candle[] | undefined;
     if (!ownerAdaptive) {
@@ -1226,8 +1332,8 @@ async function protectOpenPositions(
 
     const since = position.updated_at ? Date.parse(position.updated_at.replace(" ", "T") + "Z") : NaN;
     const window = freshExitWindow(candles, Number.isFinite(since) ? since - 60_000 : null, timeframeMs(timeframe));
-    if (ownerAdaptive && ownerConfig && ownerExitConfig) {
-      const dryRun = globalMode === "demo" || ownerConfig.execution.mode !== "live";
+    if (ownerAdaptive && ownerConfigResolved && ownerExitConfig) {
+      const dryRun = globalMode === "demo" || ownerConfigResolved.execution.mode !== "live";
       if (await manageBreakout(env, { id: position.bot_id ?? 0, name: botNames.get(position.bot_id!) || `Бот #${position.bot_id}` }, account, position, ownerExitConfig, candles, window, dryRun)) {
         result.trades += 1;
         continue;
@@ -1313,13 +1419,15 @@ async function protectOpenPositions(
     }
     const botConfig = position.bot_id ? botConfigs.get(position.bot_id) : undefined;
     const dryRun = globalMode === "demo" || (botConfig ? botConfig.execution.mode !== "live" : false);
+    const classicExitConfig = snapshotExitConfig ?? protectOnly;
     const bot: BotRef = {
       id: position.bot_id ?? 0,
       name: position.bot_id ? botNames.get(position.bot_id) || `Бот #${position.bot_id}` : "Вручную",
     };
-    // Orphans are managed as SL/TP only (manual-style), never the strategy's
-    // partial-exit rule; protectOnlyConfig disables doubleExit for them.
-    const handled = await runClassicPosition(env, bot, account, position, protectOnly, candles, window, dryRun);
+    // Orphans are managed with the exit config captured at entry; legacy rows
+    // without a snapshot fall back to SL/TP only (protectOnlyConfig), never
+    // the strategy's partial-exit rule.
+    const handled = await runClassicPosition(env, bot, account, position, classicExitConfig, candles, window, dryRun);
     if (handled.traded) {
       result.trades += 1;
       if (!handled.partial) {
