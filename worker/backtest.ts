@@ -115,23 +115,10 @@ function round(value: number, digits = 2): number {
 }
 
 /**
- * Size a position the way risk.ts does: risk `riskPerTradePct` of equity over
- * the stop distance, capped at `maxPositionQuotePct` of equity.
- */
-function positionSize(equity: number, entry: number, stop: number, config: StrategyConfig): number {
-  const risk = config.risk;
-  const stopDistance = Math.abs(entry - stop) || entry * 0.02;
-  const riskAmount = (equity * (risk.riskPerTradePct || 1)) / 100;
-  const costByRisk = (riskAmount / stopDistance) * entry;
-  const maxCost = (equity * (risk.maxPositionQuotePct || 20)) / 100;
-  return Math.min(costByRisk, maxCost);
-}
-
-/**
  * Full risk.ts sizing mirror for the replay: dynamic multiplier (drawdown and
- * losing streak), volatility discount, the 0.5 floor, the minimum position
- * size, free-balance check and the slot cap. Without these the backtest
- * opened $30 positions in a drawdown that live risk.ts would have refused.
+ * losing streak), volatility discount, the minimum position size, free-balance
+ * check and the slot cap. Without these the backtest opened $30 positions in a
+ * drawdown that live risk.ts would have refused.
  */
 function sizeLikeLive(
   equity: number,
