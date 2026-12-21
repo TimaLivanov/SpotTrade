@@ -588,12 +588,16 @@ export function evaluateAdaptiveEntry(
   // An explicit takeProfitPct in the config wins.
   const configuredTpPct = Number(config.exit.takeProfitPct) || 0;
   const riskAtr = p.initialStopMult > 0 ? p.initialStopMult : p.atrMult;
-  const rawTarget = configuredTpPct > 0
-    ? price * (1 + configuredTpPct / 100)
-    : price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR);
-  const targetPrice = roundPrice(
-    Math.min(Math.max(rawTarget, price + atr4h * 2), price * (1 + MAX_TP_PCT / 100)),
-  );
+  // An explicit takeProfitPct wins without the ATR floor: otherwise a wide-ATR
+  // coin silently ignores the configured cap.
+  const targetPrice = configuredTpPct > 0
+    ? roundPrice(Math.min(price * (1 + configuredTpPct / 100), price * (1 + MAX_TP_PCT / 100)))
+    : roundPrice(
+        Math.min(
+          Math.max(price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR), price + atr4h),
+          price * (1 + MAX_TP_PCT / 100),
+        ),
+      );
 
   features.stop_pct = round(stopPct, 2);
   features.target_pct = round(((targetPrice - price) / price) * 100, 2);
