@@ -2,6 +2,7 @@ import type { Env, StrategyConfig, TradeSignal } from "./types";
 import { fetchBalance } from "./exchanges";
 import type { ExchangeAccount } from "./types";
 import { tradingEnabled } from "./db";
+import { ROUND_TRIP_FEE_PCT } from "./costs";
 
 export interface RiskDecision {
   approved: boolean;
@@ -32,9 +33,6 @@ export interface RiskContext {
   /** Human-readable reasons for the multiplier. */
   notes: string[];
 }
-
-/** Round-trip taker fee used by the edge filter: 0.1 % entry + 0.1 % exit. */
-const ROUND_TRIP_FEE_PCT = 0.2;
 
 export async function buildRiskContext(
   env: Env,

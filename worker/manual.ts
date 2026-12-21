@@ -1,5 +1,9 @@
 import { getTradingMode, logEvent } from "./db";
-import { DRY_RUN_FEE_PCT, DRY_RUN_SLIPPAGE_PCT, executeSell, resolveEntryTrade } from "./execution";
+import { FEE_PCT_PER_SIDE, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+import { executeSell, resolveEntryTrade } from "./execution";
+
+const DRY_RUN_FEE_PCT = FEE_PCT_PER_SIDE;
+const DRY_RUN_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
 import {
   cachedCandles,
   fetchBalance,
@@ -91,6 +95,17 @@ export async function executeManualTrade(
     // the default strategy (ATR when candles are available, otherwise %).
     const levels = await manualProtectiveLevels(env, account, symbol, price, input);
     input = { ...input, stop_loss: levels.stop_loss, take_profit: levels.take_profit };
+
+    // One open position per coin per account (ux_positions_open_symbol): a
+    // manual buy must not collide with a bot's open position.
+    const foreign = await env.DB.prepare(
+      "SELECT id, bot_id FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0 AND bot_id IS NOT NULL LIMIT 1",
+    )
+      .bind(account.id, symbol)
+      .first<{ id: number; bot_id: number | null }>();
+    if (foreign) {
+      throw new Error(`Монета уже в открытой позиции бота #${foreign.bot_id ?? "?"} — сначала закройте её`);
+    }
 
     if (!dryRun) {
       const balance = await fetchBalance(account, env);

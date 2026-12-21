@@ -3,6 +3,7 @@ import { type ExitDecision, MAX_TP_PCT, MIN_RR, protectiveLevels, roundPrice } f
 import { aggregateCandles, ENTRY_TIMEFRAME, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import { applyMarketFilter } from "./market_filter";
+import { breakevenCostPct } from "./costs";
 
 export interface Evaluation {
   signal: TradeSignal | null;
@@ -608,10 +609,10 @@ export function evaluateAdaptiveEntry(
   // An explicit takeProfitPct in the config wins.
   const configuredTpPct = Number(config.exit.takeProfitPct) || 0;
   const riskAtr = p.initialStopMult > 0 ? p.initialStopMult : p.atrMult;
-  // An explicit takeProfitPct wins without the ATR floor: otherwise a wide-ATR
-  // coin silently ignores the configured cap.
+  // An explicit takeProfitPct wins without the ATR floor or the ATR ceiling:
+  // the user's percentage is honoured exactly (same rule as protectiveLevels).
   const targetPrice = configuredTpPct > 0
-    ? roundPrice(Math.min(price * (1 + configuredTpPct / 100), price * (1 + MAX_TP_PCT / 100)))
+    ? roundPrice(price * (1 + configuredTpPct / 100))
     : roundPrice(
         Math.min(
           Math.max(price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR), price + atr4h),
@@ -660,11 +661,11 @@ export function evaluateAdaptiveEntry(
 }
 
 /**
- * Move the stop above the entry after the partial exit so the runner is truly
- * break-even after costs, not just on paper: 0.1 % entry fee + 0.1 % exit fee
- * + 0.05 % slippage per fill = 0.3 %, plus a small buffer for rounding.
+ * Break-even stop move after the partial exit, % above entry. Kept as a named
+ * export for existing callers; the number itself lives in costs.ts and the
+ * actual entry fee is used when the position knows it.
  */
-export const ADAPTIVE_BREAKEVEN_COST_PCT = 0.35;
+export const ADAPTIVE_BREAKEVEN_COST_PCT = breakevenCostPct();
 
 export interface AdaptivePosition {
   avg_price: number;
@@ -674,12 +675,14 @@ export interface AdaptivePosition {
   take_profit?: number | null;
   /** Current trailing level; null until the first ratchet (then = the entry level). */
   trailing_stop: number | null;
-  /** 1 when the partial exit already fired (80% of the position). */
+  /** 1 when the partial exit already fired. */
   partial_exit_done: number | null;
   /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
   highest_price: number | null;
   /** Entry time; the entry bar's high may have happened before the buy. */
   opened_at?: string | number | null;
+  /** Actual entry fee as % of notional (from the buy trade); null = use the default. */
+  entry_fee_pct?: number | null;
 }
 
 export interface AdaptiveStep {
@@ -759,27 +762,31 @@ export function manageAdaptive(
 
   // ------------------------------------------------------------------
   // 1. ЧАСТИЧНЫЙ ВЫХОД (Вариант Б).
-  //    При росте на +1×ATR от входа продаём 80% позиции, переносим стоп
-  //    на безубыток, оставшиеся 20% держим на трейлинге от пика.
-  //    Доля первого выхода — 80%: остаток после такого выхода почти
-  //    всегда возвращался к нулю, поэтому фиксируем большую часть прибыли сразу.
+  //    При росте на +1×ATR от входа продаём долю позиции (doubleExit.partialExitRatio,
+  //    по умолчанию 0.8), переносим стоп на безубыток, остаток держим на
+  //    трейлинге от пика. Доля берётся из конфига стратегии, а не зашита в коде.
   // ------------------------------------------------------------------
+  const rawPartial = Number(config.exit.doubleExit?.partialExitRatio);
+  const partialRatio = Number.isFinite(rawPartial) && rawPartial > 0 && rawPartial < 1 ? rawPartial : 0.8;
+  const partialPct = Math.round(partialRatio * 100);
+  // Actual entry fee when known; otherwise the standard cost model.
+  const breakEvenPct = breakevenCostPct(position.entry_fee_pct ?? null);
   if (!partialDone && atr4h && atr4h > 0 && price >= entry + atr4h) {
     const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
     // Break-even after commissions/slippage, not raw entry: otherwise the
     // runner closing at entry still loses the round-trip cost.
-    const breakEvenStop = roundPrice(entry * (1 + ADAPTIVE_BREAKEVEN_COST_PCT / 100));
+    const breakEvenStop = roundPrice(entry * (1 + breakEvenPct / 100));
     return {
       exit: {
         exit: true,
-        reason: `Частичный выход 80%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
+        reason: `Частичный выход ${partialPct}%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
         price,
         kind: "target",
-        partial_exit_ratio: 0.8,
+        partial_exit_ratio: partialRatio,
       },
       trailing_stop: newTrailing,
       changed: true,
-      partial: { ratio: 0.8, newStop: breakEvenStop, newTrailing },
+      partial: { ratio: partialRatio, newStop: breakEvenStop, newTrailing },
     };
   }
 
@@ -794,7 +801,7 @@ export function manageAdaptive(
   if (partialDone) {
     // Break-even after costs. Legacy positions stored raw entry here, so use
     // the fee-aware floor unless the stop was already moved higher.
-    const breakEvenFloor = roundPrice(entry * (1 + ADAPTIVE_BREAKEVEN_COST_PCT / 100));
+    const breakEvenFloor = roundPrice(entry * (1 + breakEvenPct / 100));
     const storedStop = Number(position.stop_loss);
     hard = Number.isFinite(storedStop) && storedStop >= breakEvenFloor ? storedStop : breakEvenFloor;
   } else if (p.initialStopMult > 0) {

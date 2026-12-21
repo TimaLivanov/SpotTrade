@@ -210,6 +210,11 @@ export async function autoSelectCoins(
 
   const rs = new Map<string, number | null>();
   const styles = new Map<string, StyleReading>();
+  // 30-day return feeds the same coin-trend rule as market_filter.ts: a coin
+  // that is falling over 30 days is not a dip, so the review must not put it
+  // into the bot just for the runtime filter to reject every setup.
+  const ret30 = new Map<string, number | null>();
+  const minRet30 = config.marketFilter?.enabled === false ? 0 : Number(config.marketFilter?.minCoinReturn30dPct ?? 0);
   for (const symbol of pool) {
     if (subrequestBudgetLeft() < 1) {
       return { skipped: `исчерпан бюджет запросов (${rs.size} из ${pool.length} монет оценено)` };
@@ -217,6 +222,11 @@ export async function autoSelectCoins(
     try {
       const closes = closedCloses(await fetchCandles(env, account.exchange, symbol, DAILY_TIMEFRAME, DAILY_LIMIT));
       rs.set(symbol, closes.length > windowDays ? relativeStrength(closes, btcCloses, windowDays) : null);
+      if (closes.length >= 31) {
+        const now = closes[closes.length - 1];
+        const past = closes[closes.length - 31];
+        ret30.set(symbol, past > 0 ? ((now - past) / past) * 100 : null);
+      }
       if (closes.length >= 16) styles.set(symbol, classifyCoinStyle(closes));
     } catch {
       rs.set(symbol, null);
@@ -236,6 +246,11 @@ export async function autoSelectCoins(
   const rank = new Map(ranked.map(([s], i) => [s, i + 1] as const));
   const target = ranked
     .filter(([s]) => !forbidden.has(s) && (rs.get(s) ?? 0) >= rsMin)
+    .filter(([s]) => {
+      if (!(minRet30 < 0)) return true;
+      const r = ret30.get(s);
+      return r === undefined || r === null || r >= minRet30;
+    })
     .filter(([s]) => !requiredStyle || styles.get(s)?.style === requiredStyle)
     .filter(([s]) => config.kind !== "profile" || styles.get(s)?.style !== "avoid")
     .slice(0, count)
@@ -297,6 +312,13 @@ export async function autoSelectCoins(
     if (value < rsMin) {
       removed.push({ symbol, rs: value, reason: `не сильнее BTC за ${windowDays} дн. (${fmt(value)})` });
       continue;
+    }
+    {
+      const r30 = ret30.get(symbol);
+      if (minRet30 < 0 && r30 !== undefined && r30 !== null && r30 < minRet30) {
+        removed.push({ symbol, rs: value, reason: `падает за 30 дн. (${r30.toFixed(1)}% < ${minRet30}%)` });
+        continue;
+      }
     }
     if (r !== undefined && r > count + HYSTERESIS) {
       removed.push({ symbol, rs: value, reason: `ранг ${r} — вне топ-${count + HYSTERESIS}` });

@@ -24,8 +24,10 @@ import type { Candle, Env } from "./types";
  *  - position size = min(risk-based, maxPositionQuotePct) of current equity.
  */
 
-export const BACKTEST_FEE_PCT = 0.1;
-export const BACKTEST_SLIPPAGE_PCT = 0.05;
+import { FEE_PCT_PER_SIDE, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+
+export const BACKTEST_FEE_PCT = FEE_PCT_PER_SIDE;
+export const BACKTEST_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
 
 export interface BacktestTrade {
   symbol: string;
@@ -122,7 +124,65 @@ function positionSize(equity: number, entry: number, stop: number, config: Strat
   const riskAmount = (equity * (risk.riskPerTradePct || 1)) / 100;
   const costByRisk = (riskAmount / stopDistance) * entry;
   const maxCost = (equity * (risk.maxPositionQuotePct || 20)) / 100;
-  return Math.max(0, Math.min(costByRisk, maxCost));
+  return Math.min(costByRisk, maxCost);
+}
+
+/**
+ * Full risk.ts sizing mirror for the replay: dynamic multiplier (drawdown and
+ * losing streak), volatility discount, the 0.5 floor, the minimum position
+ * size, free-balance check and the slot cap. Without these the backtest
+ * opened $30 positions in a drawdown that live risk.ts would have refused.
+ */
+function sizeLikeLive(
+  equity: number,
+  entry: number,
+  stop: number,
+  config: StrategyConfig,
+  sizeFactor: number,
+  openCost: number,
+  openCount: number,
+  state: { peak: number; consecutiveLosses: number; dailyLoss: number; dayKey: string },
+  barTs: number,
+): number {
+  const risk = config.risk;
+  const stopDistance = Math.abs(entry - stop) || entry * 0.02;
+  const maxCost = (equity * (risk.maxPositionQuotePct || 20)) / 100;
+  const maxSlots = maxCost > 0 ? Math.max(1, Math.floor(equity / maxCost + 1e-9)) : risk.maxOpenTrades;
+  if (openCount >= maxSlots) return 0;
+  const regimeFactor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
+  if (regimeFactor <= 0) return 0;
+
+  const drawdownPct = state.peak > 0 ? Math.max(0, ((state.peak - equity) / state.peak) * 100) : 0;
+  let dynamic = 1;
+  if (drawdownPct >= 8) dynamic *= 0.4;
+  else if (drawdownPct >= 5) dynamic *= 0.6;
+  else if (drawdownPct >= 3) dynamic *= 0.8;
+  if (state.consecutiveLosses >= 3) dynamic *= 0.6;
+  else if (state.consecutiveLosses >= 2) dynamic *= 0.8;
+  const dynamicEnabled = risk.dynamicRisk !== false;
+  const dynamicFactor = dynamicEnabled ? Math.min(Math.max(1, Number(risk.maxRiskMultiplier) || 1.2), Math.max(0.5, dynamic)) : 1;
+
+  const volatilityPct = (stopDistance / entry) * 100;
+  const volFactor = volatilityPct > 8 ? 0.6 : volatilityPct > 5 ? 0.8 : 1;
+  const factor = regimeFactor * dynamicFactor * volFactor;
+  if (factor < 0.5) return 0;
+
+  // Daily loss limit, same UTC day as risk.ts.
+  const dayKey = new Date(barTs).toISOString().slice(0, 10);
+  if (state.dayKey !== dayKey) {
+    state.dayKey = dayKey;
+    state.dailyLoss = 0;
+  }
+  const lossLimit = (equity * risk.dailyLossLimitPct) / 100;
+  if (state.dailyLoss >= lossLimit) return 0;
+
+  const base = Math.min((equity * (risk.riskPerTradePct || 1)) / 100 / stopDistance * entry, maxCost) * factor;
+  const minQuote = Math.max(Number(risk.minPositionQuote ?? 25), maxCost * (Number(risk.minPositionSharePct ?? 25) / 100));
+  if (base < minQuote) return 0;
+  // Dry-run free balance = equity - locked cost of open positions.
+  const available = Math.max(0, equity - openCost);
+  if (available < base) return 0;
+  return base;
 }
 
 /**
@@ -248,6 +308,9 @@ export async function backtestSymbol(
   let equity = startBalance;
   let peak = equity;
   let maxDrawdown = 0;
+  // Risk-state mirror for sizeLikeLive (per-symbol replay; account-wide slots
+  // are still a simplification of the report).
+  const riskState = { peak: startBalance, consecutiveLosses: 0, dailyLoss: 0, dayKey: "" };
   const trades: BacktestTrade[] = [];
   const curve: Array<{ ts: number; equity: number }> = [];
   let open: {
@@ -323,6 +386,9 @@ export async function backtestSymbol(
       if (!exit) {
       if (adaptive) {
         // AdaptiveTrend: exit on the 1h close, ratchet on the completed 4h bar.
+        // The current close is part of the peak before the strategy decides, the
+        // same order the live engine uses.
+        open.highest = Math.max(open.highest, bar.close);
         const step = manageAdaptive(completedH4(window), sinceWindow, config, {
           avg_price: open.entry_price,
           stop_loss: open.stop_loss,
@@ -339,7 +405,6 @@ export async function backtestSymbol(
         } else {
           exit = step.exit;
         }
-        open.highest = Math.max(open.highest, bar.close);
       } else {
         const step = manageClassic(window, sinceWindow, config, {
           amount: open.amount,
@@ -384,6 +449,7 @@ export async function backtestSymbol(
         open.stop_loss = partial.newStop;
         open.trailing_stop = partial.newTrailing;
         equity += net;
+        if (equity > riskState.peak) riskState.peak = equity;
       } else if (exit?.exit) {
         const proceeds = open.amount * exit.price;
         const feeOut = proceeds * (costPct / 100);
@@ -396,6 +462,14 @@ export async function backtestSymbol(
         const totalFees = open.partial_fees + fees;
         equity += net;
         openCount -= 1;
+        // Update the risk-state mirror the same way risk.ts reads closed trades.
+        if (equity > riskState.peak) riskState.peak = equity;
+        riskState.consecutiveLosses = totalNet < 0 ? riskState.consecutiveLosses + 1 : 0;
+        const closeDay = new Date(bar.ts).toISOString().slice(0, 10);
+        if (totalNet < 0) {
+          riskState.dayKey = closeDay;
+          riskState.dailyLoss += Math.abs(totalNet);
+        }
         trades.push({
           symbol,
           entry_ts: open.entry_ts,
@@ -457,7 +531,17 @@ export async function backtestSymbol(
           const levels = adaptive
             ? { stop_loss: Number(signal.stop_loss), take_profit: Number(signal.take_profit) }
             : await protectiveLevels(window, config, entry, {}, options.env, symbol);
-          const cost = positionSize(equity, entry, levels.stop_loss, config) * (adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1);
+          const cost = sizeLikeLive(
+            equity,
+            entry,
+            levels.stop_loss,
+            config,
+            adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1,
+            0,
+            0,
+            riskState,
+            bar.ts,
+          );
           if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
             openCount += 1;
             // Breakout mode: the frozen support level + widened emergency stop

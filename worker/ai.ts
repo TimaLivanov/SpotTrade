@@ -4,7 +4,9 @@ import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import type { NewsDigest } from "./news";
 
 const GROQ_URL = "https://api.groq.com/openai/v1/chat/completions";
-const FALLBACK_MODELS = ["openai/gpt-oss-20b", "llama-3.3-70b-versatile"];
+// llama-3.3-70b-versatile was removed from Groq: keeping it in the fallback
+// chain spent a request and a retry on a guaranteed "model does not exist".
+const FALLBACK_MODELS = ["openai/gpt-oss-20b"];
 
 interface Message {
   role: "system" | "user" | "assistant";
@@ -360,7 +362,14 @@ export async function aiConfirmSignal(
       if (!/json/i.test(msg)) throw first;
       content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 320 });
     }
-    const parsed = parseJsonObject<any>(content);
+    let parsed = parseJsonObject<any>(content);
+    if (!parsed) {
+      // A model can answer in prose even in json mode ("ИИ вернул ответ без
+      // JSON" wasted the setup until the next tick). One plain-text retry lets
+      // parseJsonObject pull the object out; costs one request, not the window.
+      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 320 });
+      parsed = parseJsonObject<any>(content);
+    }
     if (!parsed) throw new Error("ИИ вернул ответ без JSON");
     let action: string = ["buy", "sell", "hold"].includes(parsed.action) ? parsed.action : "hold";
     let reason = String(parsed.reason || "").slice(0, 400);

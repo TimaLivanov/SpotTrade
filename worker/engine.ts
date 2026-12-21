@@ -86,6 +86,8 @@ interface OpenPositionRow {
   break_alerted?: number | null;
   /** Frozen strategy config of the trade that opened this position. */
   exit_config?: string | null;
+  /** Actual entry fee as % of notional (for the fee-aware breakeven stop). */
+  entry_fee_pct?: number | null;
 }
 
 /** Per-position exit config snapshot: a strategy switch must not move an open trade's stop rules. */
@@ -153,6 +155,7 @@ interface ManagedPosition {
   break_below?: number | null;
   break_alerted?: number | null;
   exit_config?: string | null;
+  entry_fee_pct?: number | null;
 }
 
 /**
@@ -452,7 +455,12 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     if (adaptive && !plan.symbols.includes(btc)) plan.contextSymbols = [btc];
     for (const symbol of [...plan.symbols, ...(plan.contextSymbols ?? [])]) {
       queue(plan.account.exchange, symbol, ENTRY_TIMEFRAME, plan.bot.id);
-      if (adaptive && symbol === btc) {
+      // AdaptiveTrend reads daily closes for relative strength, the coin's
+      // 7-day momentum and the market filter's 30-day trend. Without them
+      // those filters silently pass (closedDaily returns null), so the live
+      // bot traded coins the backtest would have rejected. Daily candles have
+      // a 6h TTL in D1, so on most cycles they cost no external request.
+      if (adaptive) {
         queue(plan.account.exchange, symbol, DAILY_TIMEFRAME, plan.bot.id);
       }
     }
@@ -651,6 +659,10 @@ function isRoutineRiskRejection(reason: string): boolean {
     /Недостаточно свободного баланса/i.test(reason) ||
     /Свободных слотов/i.test(reason) ||
     /низкий множитель риска/i.test(reason) ||
+    /Дневной лимит убытка/i.test(reason) ||
+    /Некорректный стоп-лосс/i.test(reason) ||
+    /запрещает новые входы/i.test(reason) ||
+    /ниже минимума .*комиссии/i.test(reason) ||
     /Торговля выключена/i.test(reason)
   );
 }
@@ -796,7 +808,7 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted, exit_config FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol, bot.id)
         .first<ManagedPosition>();
@@ -821,12 +833,12 @@ async function runBot(
             result.trades += 1;
             continue;
           }
-          const step = manageAdaptive(completedH4(candles, true), window, exitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
-
-          // Persist the highest price seen so far (used for trailing-from-peak).
+          // Current price is part of the peak before the strategy runs, so a
+          // partial exit trails from the true high of the move, not yesterday's.
           const newHighest = position.highest_price != null
             ? Math.max(position.highest_price, price)
             : price;
+          const step = manageAdaptive(completedH4(candles, true), window, exitConfig, { ...position, highest_price: newHighest }, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
           if (step.partial) {
             // Partial exit: sell 80%, move stop to breakeven, trail the rest from peak.
@@ -1265,7 +1277,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted, exit_config
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -1376,12 +1388,11 @@ async function protectOpenPositions(
         continue;
       }
       const price = candles[candles.length - 1]?.close ?? position.avg_price;
-      const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
-
-      // Persist the highest price seen so far (used for trailing-from-peak).
+      // Current price is part of the peak before the strategy runs (see runBot).
       const newHighest = position.highest_price != null
         ? Math.max(position.highest_price, price)
         : price;
+      const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, { ...position, highest_price: newHighest }, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
       if (step.partial) {
         try {

@@ -3,6 +3,7 @@ import { logEvent } from "./db";
 import { fetchPrice, limitBuyBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
 import { protectiveLevels } from "./exits";
 import { notify, sellMessage } from "./notify";
+import { FEE_PCT_PER_SIDE, MAKER_FILL_PCT, SLIPPAGE_PCT_PER_SIDE } from "./costs";
 import type { Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 
 interface BotRef {
@@ -10,21 +11,10 @@ interface BotRef {
   name: string;
 }
 
-/**
- * Demo executions must show the same costs as a real order, otherwise the demo
- * always looks better than live. Taker fee is the standard 0.1 % per side;
- * slippage is a conservative 0.05 % per fill (worse buy, worse sell).
- */
-export const DRY_RUN_FEE_PCT = 0.1;
-export const DRY_RUN_SLIPPAGE_PCT = 0.05;
-/**
- * Demo maker entry: the real Bybit bot places a post-only-ish limit at the best
- * bid and skips the entry if it does not fill within ~3 seconds. In demo we
- * model that honestly with a deterministic 65 % fill rate (no extra market
- * slippage on the fill, fee still 0.1 %). A deterministic hash keeps the same
- * signal from flipping between runs/tests.
- */
-export const DRY_RUN_MAKER_FILL_PCT = 65;
+/** Re-exported for callers that imported the old names from this module. */
+export const DRY_RUN_FEE_PCT = FEE_PCT_PER_SIDE;
+export const DRY_RUN_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
+export const DRY_RUN_MAKER_FILL_PCT = MAKER_FILL_PCT;
 
 function dryMakerFills(symbol: string, minuteBucket: number): boolean {
   let hash = 2166136261;
@@ -224,6 +214,7 @@ export async function executeBuy(
     .first<{ id: number }>();
 
   const entryTradeId = result?.id ?? null;
+  const entryFeePct = cost > 0 ? (fee / cost) * 100 : null;
   const trailing = adaptive && Number(signal.trailing_stop) > 0 ? Number(signal.trailing_stop) : null;
   const sizeFactor = adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1;
 
@@ -257,9 +248,9 @@ export async function executeBuy(
           : null;
     const nextTrail = trailing !== null ? (prevTrail > 0 ? Math.max(prevTrail, trailing) : trailing) : existing.trailing_stop;
     await env.DB.prepare(
-      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = COALESCE(profile_style, ?), break_level = COALESCE(break_level, ?), exit_config = COALESCE(exit_config, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_fee_pct = COALESCE(?, entry_fee_pct), profile_style = COALESCE(profile_style, ?), break_level = COALESCE(break_level, ?), exit_config = COALESCE(exit_config, ?), status = 'open', updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, profileStyle ?? null, breakout?.level ?? null, JSON.stringify(config), existing.id)
+      .bind(newAmount, avg, nextStop, nextTarget, nextTrail, sizeFactor, entryFeePct, profileStyle ?? null, breakout?.level ?? null, JSON.stringify(config), existing.id)
       .run();
   } else if (existing) {
     // Reopening a CLOSED row: partial-exit state belongs to the previous trade.
@@ -268,15 +259,15 @@ export async function executeBuy(
     // was closed seconds later at 0 PnL. highest_price is stale for the same
     // reason and would distort the trailing-from-peak level.
     await env.DB.prepare(
-      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, exit_config = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_fee_pct = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, exit_config = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
-      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config), existing.id)
+      .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryFeePct, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config), existing.id)
       .run();
   } else {
     await env.DB.prepare(
-      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, profile_style, entry_trade_id, partial_exit_done, highest_price, break_level, exit_config, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 'open')",
+      "INSERT INTO positions (bot_id, exchange_account_id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, size_factor, entry_fee_pct, profile_style, entry_trade_id, partial_exit_done, highest_price, break_level, exit_config, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, ?, ?, 'open')",
     )
-      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config))
+      .bind(bot.id, account.id, symbol, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryFeePct, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config))
       .run();
   }
 
