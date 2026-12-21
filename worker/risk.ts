@@ -313,15 +313,10 @@ export async function evaluateRisk(
   const volatilityPct = (stopDistance / signal.entry) * 100;
   const volFactor = volatilityPct > 8 ? 0.6 : volatilityPct > 5 ? 0.8 : 1;
   const factor = regimeFactor * dynamicFactor * volFactor;
-  if (factor < 0.5) {
-    return {
-      approved: false,
-      reason: `Слишком низкий множитель риска (${factor.toFixed(2)} < 0.50)`,
-      quoteAmount: 0,
-      balance: equity,
-      dryRun,
-    };
-  }
+  // No refusal on a small multiplier: the minimum-size check below already
+  // skips positions that are too tiny, while a hard 0.5 floor deadlocked the
+  // bot after a drawdown (drawdown 0.5 × wide-stop 0.8 = 0.4 < 0.5 blocked
+  // every entry, so equity could never recover).
 
   // Target size is independent of the free balance: a signal is either funded
   // in full or skipped, never shrunk to the leftover cash.

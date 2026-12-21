@@ -165,7 +165,6 @@ function sizeLikeLive(
   const volatilityPct = (stopDistance / entry) * 100;
   const volFactor = volatilityPct > 8 ? 0.6 : volatilityPct > 5 ? 0.8 : 1;
   const factor = regimeFactor * dynamicFactor * volFactor;
-  if (factor < 0.5) return 0;
 
   // Daily loss limit, same UTC day as risk.ts.
   const dayKey = new Date(barTs).toISOString().slice(0, 10);
