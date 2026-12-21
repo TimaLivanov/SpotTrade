@@ -625,6 +625,8 @@ function isRoutineRiskRejection(reason: string): boolean {
     /лимит открытых позиций/i.test(reason) ||
     /Слишком маленький размер/i.test(reason) ||
     /Недостаточно свободного баланса/i.test(reason) ||
+    /Свободных слотов/i.test(reason) ||
+    /низкий множитель риска/i.test(reason) ||
     /Торговля выключена/i.test(reason)
   );
 }

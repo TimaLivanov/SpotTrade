@@ -113,7 +113,9 @@ export async function buildRiskContext(
     notes.push("рост без просадки");
   }
   const maxMultiplier = Math.max(1, Number(risk.maxRiskMultiplier) || 1.2);
-  multiplier = Math.min(maxMultiplier, Math.max(0.25, multiplier));
+  // A tiny fraction of an already small base risk is wasted on fees and noise:
+  // in a deep drawdown it is better to skip the setup than to trade $10.
+  multiplier = Math.min(maxMultiplier, Math.max(0.5, multiplier));
 
   return {
     balance,
@@ -255,25 +257,55 @@ export async function evaluateRisk(
 
   const ctx = riskContext ?? (await buildRiskContext(env, account, config, dryRun, newsRisk).catch(() => null));
 
-  // Open positions already lock part of the deposit. In dry-run the balance is
-  // virtual and nothing is actually deducted, so without this the bot bought
-  // 10 × 20 % = 200 % of a 1000 USDT deposit. Live free balance already excludes
-  // spent USDT, so the lock is applied only to the virtual balance.
+  // Open positions already lock part of the deposit. Count them once for both
+  // modes: slots and free balance are derived from the account, not per bot.
+  const openRow = await env.DB.prepare(
+    "SELECT COUNT(*) AS n, COALESCE(SUM(amount * avg_price), 0) AS cost FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
+  )
+    .bind(account.id)
+    .first<{ n: number; cost: number }>();
+  const openCount = Number(openRow?.n || 0);
+  const openCost = Number(openRow?.cost || 0);
+
+  // Dry-run balance is virtual equity (nothing is deducted on buy), so free
+  // balance = equity - locked. Live fetchBalance returns free quote currency;
+  // equity adds the cost of the coins already held.
+  let equity = balance;
   let available = balance;
   if (dryRun) {
-    const openCostRow = await env.DB.prepare(
-      "SELECT COALESCE(SUM(amount * avg_price), 0) AS cost FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
-    )
-      .bind(account.id)
-      .first<{ cost: number }>();
-    available = Math.max(0, balance - Number(openCostRow?.cost || 0));
+    available = Math.max(0, balance - openCost);
+  } else {
+    equity = balance + openCost;
+    available = balance;
   }
 
-  const riskAmount = (balance * risk.riskPerTradePct) / 100;
+  const riskAmount = (equity * risk.riskPerTradePct) / 100;
   const qtyByRisk = riskAmount / stopDistance;
   const costByRisk = qtyByRisk * signal.entry;
-  const maxCost = (balance * risk.maxPositionQuotePct) / 100;
+  const maxCost = (equity * risk.maxPositionQuotePct) / 100;
+
   const regimeFactor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
+  if (regimeFactor <= 0) {
+    return {
+      approved: false,
+      reason: "Режим BTC запрещает новые входы (множитель размера 0)",
+      quoteAmount: 0,
+      balance: equity,
+      dryRun,
+    };
+  }
+  // Money cap on simultaneous positions: at 20 % of equity there are 5 slots.
+  // When they are all filled the next signal waits instead of opening a stub.
+  const maxSlots = maxCost > 0 ? Math.max(1, Math.floor(equity / maxCost + 1e-9)) : risk.maxOpenTrades;
+  if (openCount >= maxSlots) {
+    return {
+      approved: false,
+      reason: `Свободных слотов позиции нет (${openCount}/${maxSlots} занято по ${risk.maxPositionQuotePct} % баланса)`,
+      quoteAmount: 0,
+      balance: equity,
+      dryRun,
+    };
+  }
 
   // Dynamic risk: drawdown / losing streak / news lower the size; extreme
   // volatility (wide stop vs price) adds another discount. Nothing here can
@@ -283,7 +315,23 @@ export async function evaluateRisk(
   const volatilityPct = (stopDistance / signal.entry) * 100;
   const volFactor = volatilityPct > 8 ? 0.6 : volatilityPct > 5 ? 0.8 : 1;
   const factor = regimeFactor * dynamicFactor * volFactor;
-  const quoteAmount = Math.min(costByRisk, maxCost, available) * factor;
+  if (factor < 0.5) {
+    return {
+      approved: false,
+      reason: `Слишком низкий множитель риска (${factor.toFixed(2)} < 0.50)`,
+      quoteAmount: 0,
+      balance: equity,
+      dryRun,
+    };
+  }
+
+  // Target size is independent of the free balance: a signal is either funded
+  // in full or skipped, never shrunk to the leftover cash.
+  const base = Math.min(costByRisk, maxCost) * factor;
+  const minQuote = Math.max(
+    Number(risk.minPositionQuote ?? 25),
+    maxCost * (Number(risk.minPositionSharePct ?? 25) / 100),
+  );
   const reasonParts: string[] = [];
   if (regimeFactor < 1) reasonParts.push(`режим BTC ×${regimeFactor.toFixed(2)}`);
   if (dynamicFactor !== 1) {
@@ -293,24 +341,31 @@ export async function evaluateRisk(
   }
   if (volFactor < 1) reasonParts.push(`волатильность ×${volFactor} (стоп ${volatilityPct.toFixed(1)}%)`);
 
-  if (quoteAmount < 5) {
-    const noFree = dryRun && available < 5 && available < Math.min(costByRisk, maxCost);
+  if (base < minQuote) {
     return {
       approved: false,
-      reason: noFree
-        ? `Недостаточно свободного баланса: открыто позиций на ${(balance - available).toFixed(2)} из ${balance.toFixed(2)} ${risk.quote}`
-        : `Слишком маленький размер сделки (${quoteAmount.toFixed(2)} ${risk.quote})${reasonParts.length ? ` после ${reasonParts.join("; ")}` : ""}`,
+      reason: `Слишком маленький размер сделки (${base.toFixed(2)} < ${minQuote.toFixed(2)} ${risk.quote})${reasonParts.length ? ` после ${reasonParts.join("; ")}` : ""}`,
       quoteAmount: 0,
-      balance,
+      balance: equity,
+      dryRun,
+    };
+  }
+  if (available < base) {
+    return {
+      approved: false,
+      reason: `Недостаточно свободного баланса: нужно ${base.toFixed(2)}, свободно ${available.toFixed(2)} из ${equity.toFixed(2)} ${risk.quote}`,
+      quoteAmount: 0,
+      balance: equity,
       dryRun,
     };
   }
 
+  const quoteAmount = base;
   return {
     approved: true,
     reason: `Риск ${(riskAmount * factor).toFixed(2)} ${risk.quote}, размер ${quoteAmount.toFixed(2)} ${risk.quote}${reasonParts.length ? ` (${reasonParts.join("; ")})` : ""}`,
     quoteAmount: round(quoteAmount, 2),
-    balance,
+    balance: equity,
     dryRun,
   };
 }

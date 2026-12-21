@@ -94,10 +94,16 @@ export interface StrategyConfig {
     riskPerTradePct: number;
     maxPositionQuotePct: number;
     /** 0 = no cap: on spot the only real limit is the free USDT balance. */
+    /** Notice: the bot also sees how many of these slots are filled on the
+     *  account, but the account lock itself is enforced separately. */
     maxOpenTrades: number;    minConfidence: number;
     dailyLossLimitPct: number;
     quote: string;
     dryRunBalance: number;
+    /** Smallest sensible position in quote currency (0 = only maxOpenTrades). */
+    minPositionQuote: number;
+    /** And at least this share of the max position size, %. */
+    minPositionSharePct: number;
     /**
      * Minimum take-profit distance expressed in round-trip fees. 5 means the
      * target must be at least 5 × (0.1 % + 0.1 %) = 1 % away, otherwise the
@@ -295,6 +301,8 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     dailyLossLimitPct: 7,
     quote: "USDT",
     dryRunBalance: 1000,
+    minPositionQuote: 25,
+    minPositionSharePct: 25,
     minEdgeFeeMult: 5,
     dynamicRisk: true,
     maxRiskMultiplier: 1.2,
