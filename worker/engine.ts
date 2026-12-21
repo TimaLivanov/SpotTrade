@@ -619,6 +619,30 @@ function decisionText(
 }
 
 /** Risk-filter refusals that are part of normal trading and must not ping Telegram. */
+/** Short-lived per-account/symbol lock: the cross-bot duplicate guard must be
+ * atomic even when two bots evaluate the same coin in concurrent cycles. */
+async function acquireSymbolLock(
+  env: Env,
+  accountId: number,
+  symbol: string,
+  botId: number,
+  signalId: number | null,
+): Promise<boolean> {
+  await env.DB.prepare("DELETE FROM symbol_locks WHERE expires_at < CURRENT_TIMESTAMP").run();
+  const result = await env.DB.prepare(
+    "INSERT OR IGNORE INTO symbol_locks (exchange_account_id, symbol, bot_id, signal_id, expires_at) VALUES (?, ?, ?, ?, datetime('now', '+10 minutes'))",
+  )
+    .bind(accountId, symbol, botId, signalId)
+    .run();
+  return Number((result as { meta?: { changes?: number } }).meta?.changes ?? 0) > 0;
+}
+
+async function releaseSymbolLock(env: Env, accountId: number, symbol: string, botId: number): Promise<void> {
+  await env.DB.prepare("DELETE FROM symbol_locks WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ?")
+    .bind(accountId, symbol, botId)
+    .run();
+}
+
 function isRoutineRiskRejection(reason: string): boolean {
   return (
     /ниже минимума/i.test(reason) ||
@@ -756,6 +780,7 @@ async function runBot(
 
   for (const symbol of symbols) {
     result.scanned += 1;
+    let lockHeld = false;
     try {
       const key = marketKey(account.exchange, symbol, ENTRY_TIMEFRAME);
       const candles = market.get(key);
@@ -953,6 +978,11 @@ async function runBot(
         .first<{ id: number }>();
       if (recent) continue;
 
+      // Claim the coin before spending an AI request: if another bot already
+      // holds it (open position or a concurrent entry), skip the setup.
+      if (!(await acquireSymbolLock(env, account.id, symbol, bot.id, pending?.id ?? null))) continue;
+      lockHeld = true;
+
       let signal = evaluation.signal;
       let verdict: { action: string; confidence: number; reason: string } | undefined;
       let status = "approved";
@@ -1116,6 +1146,7 @@ async function runBot(
               result.trades += 1;
               tradeId = buy.tradeId;
               status = "executed";
+              accountOpenSymbols.add(toCanonicalSymbol(symbol));
               // One card per executed entry: levels, size, confidence and the AI's verdict.
               await notify(
                 env,
@@ -1191,6 +1222,10 @@ async function runBot(
       const message = error instanceof Error ? error.message : String(error);
       result.errors.push(`Бот #${bot.id} / ${symbol}: ${message}`);
       await logEvent(env, "warning", `Пропуск ${symbol}: ${message}`, bot.id);
+    } finally {
+      if (lockHeld) {
+        await releaseSymbolLock(env, account.id, symbol, bot.id).catch(() => undefined);
+      }
     }
   }
 

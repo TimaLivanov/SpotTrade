@@ -122,6 +122,31 @@ export async function executeBuy(
     };
   }
 
+  // Last barrier before the order: the account must not already hold this coin
+  // in another bot's position. The engine symbol lock covers the usual path;
+  // this closes the gap if executeBuy is called directly or a lock expired.
+  const foreign = await env.DB.prepare(
+    "SELECT id, bot_id FROM positions WHERE exchange_account_id = ? AND symbol = ? AND status = 'open' AND amount > 0 AND bot_id IS NOT ? LIMIT 1",
+  )
+    .bind(account.id, symbol, bot.id)
+    .first<{ id: number; bot_id: number | null }>();
+  if (foreign) {
+    await logEvent(
+      env,
+      "info",
+      `Вход ${symbol} пропущен: монета уже открыта ботом #${foreign.bot_id ?? "ручной"} (защита от дубля)`,
+      bot.id,
+    );
+    return {
+      tradeId: 0,
+      price: 0,
+      amount: 0,
+      addedToPosition: false,
+      skipped: true,
+      reason: `Монета уже в открытой позиции на аккаунте (бот #${foreign.bot_id ?? "ручной"})`,
+    };
+  }
+
   if (!dryRun) {
     // Live Bybit entries prefer a maker limit at the best bid. When the budget
     // is too tight for create + poll + optional cancel, fall back to market.
