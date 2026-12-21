@@ -8,6 +8,8 @@ export interface MarketFilterInput {
   candles: Candle[];
   /** Completed BTC daily closes, oldest first. */
   btcDailyCloses?: number[] | null;
+  /** Completed coin daily closes, oldest first. */
+  dailyCloses?: number[] | null;
   config: MarketFilterConfig;
   /** Filled with the measured values for the signal card / AI context. */
   features: Record<string, unknown>;
@@ -105,6 +107,22 @@ export function applyMarketFilter(input: MarketFilterInput): MarketFilterResult 
     if (maxPct > 0 && atrPct > maxPct) {
       return {
         blocked: `❌ Перегрев волатильности: ATR 4h ${atrPct.toFixed(2)}% > ${maxPct}% — стоп превращается в монетку`,
+        sizeFactor: 0,
+        reasons,
+      };
+    }
+  }
+
+  // 4. Coin's own 30-day trend: a falling coin is not a dip, it is the trend.
+  if (cfg.minCoinReturn30dPct !== 0 && input.dailyCloses && input.dailyCloses.length >= 31) {
+    const closes = input.dailyCloses;
+    const now = closes[closes.length - 1];
+    const past = closes[closes.length - 1 - 30];
+    const ret30 = past > 0 ? ((now - past) / past) * 100 : 0;
+    features.coinFilterReturn30dPct = Math.round(ret30 * 10) / 10;
+    if (ret30 < cfg.minCoinReturn30dPct) {
+      return {
+        blocked: `❌ Монета падает за 30 дн. (${ret30.toFixed(1)}% < ${cfg.minCoinReturn30dPct}%) — лонги не открываем`,
         sizeFactor: 0,
         reasons,
       };

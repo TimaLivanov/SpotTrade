@@ -581,6 +581,7 @@ export function evaluateAdaptiveEntry(
     atr4h,
     candles,
     btcDailyCloses: ctx.btcDailyCloses,
+    dailyCloses: ctx.dailyCloses,
     config: config.marketFilter,
     features,
   });

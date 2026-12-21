@@ -42,6 +42,8 @@ export interface MarketFilterConfig {
   /** ATR(4h) as % of price must be inside [min, max]; 0 disables a bound. */
   minAtrPct: number;
   maxAtrPct: number;
+  /** Block a coin whose own 30-day return is below this % (e.g. −10). */
+  minCoinReturn30dPct: number;
 }
 
 export interface StrategyConfig {
@@ -334,8 +336,9 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     btcDrawdownPct: 12,
     btcWeakSizeFactor: 0.5,
     minTurnoverQuote: 1000000,
-    minAtrPct: 0.5,
-    maxAtrPct: 15,
+    minAtrPct: 2,
+    maxAtrPct: 8,
+    minCoinReturn30dPct: -10,
   },
   ai: { enabled: true, confirm: true, minConfidence: 0.6 },
   execution: { mode: "dry", entryOrder: "limit" },
