@@ -26,6 +26,24 @@ export const STYLE_LABELS: Record<CoinStyle, string> = {
   avoid: "Не торговать",
 };
 
+export interface MarketFilterConfig {
+  /** On by default: every adaptive entry passes the market filter. */
+  enabled: boolean;
+  /** "size" = cut the position in a weak BTC regime, "block" = refuse longs. */
+  btcRegimeMode: "off" | "size" | "block";
+  /** BTC 30-day return below −X % is weak. */
+  btcDailyDropPct: number;
+  /** BTC drawdown from its 30-day high above X % is weak. */
+  btcDrawdownPct: number;
+  /** Size multiplier in a weak BTC regime (mode "size"). */
+  btcWeakSizeFactor: number;
+  /** Minimum 24h quote turnover, USDT. 0 disables. */
+  minTurnoverQuote: number;
+  /** ATR(4h) as % of price must be inside [min, max]; 0 disables a bound. */
+  minAtrPct: number;
+  maxAtrPct: number;
+}
+
 export interface StrategyConfig {
   /** Fixed for every strategy: 1h entry inside a 4h direction. Not a setting. */
   timeframe: string;
@@ -115,6 +133,8 @@ export interface StrategyConfig {
     /** Ceiling for the positive part of the dynamic multiplier (1 = no boost). */
     maxRiskMultiplier: number;
   };
+  /** Market-level entry filter: BTC regime, liquidity, volatility corridor. */
+  marketFilter: MarketFilterConfig;
   ai: { enabled: boolean; confirm: boolean; minConfidence: number };
   execution: {
     mode: "signal" | "dry" | "live";
@@ -307,6 +327,16 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     dynamicRisk: true,
     maxRiskMultiplier: 1.2,
   },
+  marketFilter: {
+    enabled: true,
+    btcRegimeMode: "size",
+    btcDailyDropPct: 8,
+    btcDrawdownPct: 12,
+    btcWeakSizeFactor: 0.5,
+    minTurnoverQuote: 1000000,
+    minAtrPct: 0.5,
+    maxAtrPct: 15,
+  },
   ai: { enabled: true, confirm: true, minConfidence: 0.6 },
   execution: { mode: "dry", entryOrder: "limit" },
 };
@@ -346,6 +376,7 @@ export function mergeConfig(raw: unknown): StrategyConfig {
       breakoutExit: { ...base.exit.breakoutExit, ...(src.exit?.breakoutExit || {}) },
     },
     risk: { ...base.risk, ...(src.risk || {}) },
+    marketFilter: { ...base.marketFilter, ...((src as { marketFilter?: Partial<MarketFilterConfig> }).marketFilter || {}) },
     ai: { ...base.ai, ...(src.ai || {}), enabled: true },
     execution: { ...base.execution, ...(src.execution || {}) },
   };

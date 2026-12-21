@@ -2,6 +2,7 @@ import { atrEma, bollinger, ema, last, macd, prev, relativeStrength, roc, rsi, t
 import { type ExitDecision, MAX_TP_PCT, MIN_RR, protectiveLevels, roundPrice } from "./exits";
 import { aggregateCandles, ENTRY_TIMEFRAME, timeframeMs, TREND_TIMEFRAME, type TrendReading } from "./timeframes";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
+import { applyMarketFilter } from "./market_filter";
 
 export interface Evaluation {
   signal: TradeSignal | null;
@@ -312,7 +313,10 @@ export async function evaluateEntry(
       stop_loss: levels.stop_loss,
       take_profit: levels.take_profit,
       confidence,
-      reason: reasons.filter((r) => r.startsWith("✅")).map((r) => r.slice(2)).join("; "),
+      reason: reasons
+        .filter((r) => r.startsWith("✅") || r.startsWith("⚠️"))
+        .map((r) => r.slice(2))
+        .join("; "),
       score: round(score, 2),
       features,
     },
@@ -568,6 +572,21 @@ export function evaluateAdaptiveEntry(
   const atr4h = last(atrEma(h4, p.atrPeriod));
   if (!atr4h || !(atr4h > 0)) return none("ATR 4h не посчитан");
   features.atr4h = round(atr4h, 6);
+
+  // 6. Market-level filter (on by default): BTC regime, liquidity, ATR corridor.
+  //    Independent of p.btcGate — even with the old BTC gate off, weak BTC now
+  //    cuts the size instead of letting alts be bought into a slide.
+  const market = applyMarketFilter({
+    price,
+    atr4h,
+    candles,
+    btcDailyCloses: ctx.btcDailyCloses,
+    config: config.marketFilter,
+    features,
+  });
+  if (market.blocked) return none(market.blocked);
+  sizeFactor *= market.sizeFactor;
+  reasons.push(...market.reasons);
 
   const trailing = trailingStop(null, price, atr4h, p.atrMult);
   const hardStop = p.initialStopMult > 0 ? price - p.initialStopMult * atr4h : null;
