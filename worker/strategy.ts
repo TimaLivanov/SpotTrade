@@ -581,17 +581,18 @@ export function evaluateAdaptiveEntry(
 
   // Fixed target for the adaptive trade. The partial exit at +1×ATR books 80 %
   // of the position; this target is the backstop for the rest (and for a bar
-  // that jumps over +1×ATR before the partial exit ever runs). The distance is
-  // the initial risk (initialStopMult × ATR) times MIN_RR, never tighter than
-  // the 1×ATR partial level and never wider than MAX_TP_PCT — the same band
-  // protectiveLevels enforces. An explicit takeProfitPct in the config wins.
+  // that jumps over +1×ATR before the partial exit ever runs). It must stay
+  // above the partial trigger (2×ATR), otherwise the remaining 20 % is sold on
+  // the very next bar at the same +1×ATR and the trailing runner never works.
+  // Never wider than MAX_TP_PCT — the same band protectiveLevels enforces.
+  // An explicit takeProfitPct in the config wins.
   const configuredTpPct = Number(config.exit.takeProfitPct) || 0;
   const riskAtr = p.initialStopMult > 0 ? p.initialStopMult : p.atrMult;
   const rawTarget = configuredTpPct > 0
     ? price * (1 + configuredTpPct / 100)
-    : price + riskAtr * atr4h * MIN_RR;
+    : price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR);
   const targetPrice = roundPrice(
-    Math.min(Math.max(rawTarget, price + atr4h), price * (1 + MAX_TP_PCT / 100)),
+    Math.min(Math.max(rawTarget, price + atr4h * 2), price * (1 + MAX_TP_PCT / 100)),
   );
 
   features.stop_pct = round(stopPct, 2);
@@ -633,6 +634,13 @@ export function evaluateAdaptiveEntry(
     },
   };
 }
+
+/**
+ * Move the stop above the entry after the partial exit so the runner is truly
+ * break-even after costs, not just on paper: 0.1 % entry fee + 0.1 % exit fee
+ * + 0.05 % slippage per fill = 0.3 %, plus a small buffer for rounding.
+ */
+export const ADAPTIVE_BREAKEVEN_COST_PCT = 0.35;
 
 export interface AdaptivePosition {
   avg_price: number;
@@ -734,6 +742,9 @@ export function manageAdaptive(
   // ------------------------------------------------------------------
   if (!partialDone && atr4h && atr4h > 0 && price >= entry + atr4h) {
     const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
+    // Break-even after commissions/slippage, not raw entry: otherwise the
+    // runner closing at entry still loses the round-trip cost.
+    const breakEvenStop = roundPrice(entry * (1 + ADAPTIVE_BREAKEVEN_COST_PCT / 100));
     return {
       exit: {
         exit: true,
@@ -744,7 +755,7 @@ export function manageAdaptive(
       },
       trailing_stop: newTrailing,
       changed: true,
-      partial: { ratio: 0.8, newStop: entry, newTrailing },
+      partial: { ratio: 0.8, newStop: breakEvenStop, newTrailing },
     };
   }
 
@@ -757,7 +768,11 @@ export function manageAdaptive(
   // ------------------------------------------------------------------
   let hard: number;
   if (partialDone) {
-    hard = entry; // безубыток
+    // Break-even after costs. Legacy positions stored raw entry here, so use
+    // the fee-aware floor unless the stop was already moved higher.
+    const breakEvenFloor = roundPrice(entry * (1 + ADAPTIVE_BREAKEVEN_COST_PCT / 100));
+    const storedStop = Number(position.stop_loss);
+    hard = Number.isFinite(storedStop) && storedStop >= breakEvenFloor ? storedStop : breakEvenFloor;
   } else if (p.initialStopMult > 0) {
     const fixedStop = Number(position.stop_loss);
     if (Number.isFinite(fixedStop) && fixedStop > 0 && fixedStop < entry) {
