@@ -331,7 +331,10 @@ export const DEFAULT_CONFIG: StrategyConfig = {
   },
   marketFilter: {
     enabled: true,
-    btcRegimeMode: "size",
+    // The BTC-regime block/size was tested on 90d: it cut profitable rebound
+    // trades in both sets (good 76.67→74.84, bad +6.59→−3.48), so the rule is
+    // implemented but off by default; the quality checks below are active.
+    btcRegimeMode: "off",
     btcDailyDropPct: 8,
     btcDrawdownPct: 12,
     btcWeakSizeFactor: 0.5,
