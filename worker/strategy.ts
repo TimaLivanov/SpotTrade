@@ -705,7 +705,7 @@ export function manageAdaptive(
   window: Candle[],
   config: StrategyConfig,
   position: AdaptivePosition,
-  opts: { lastBarForming?: boolean; levelChangedAt?: string | number | null } = {},
+  opts: { lastBarForming?: boolean; levelChangedAt?: string | number | null; tickPrice?: number | null } = {},
 ): AdaptiveStep {
   const p = config.indicators.adaptive;
   const lastBar = window[window.length - 1];
@@ -792,21 +792,35 @@ export function manageAdaptive(
 
   let stop = start;
   let changed = false;
+  const tickPrice = Number(opts.tickPrice);
+  const hasTick = Number.isFinite(tickPrice) && tickPrice > 0;
 
   for (let n = 0; n < window.length; n += 1) {
     const bar = window[n];
     const forming = !!opts.lastBarForming && n === window.length - 1;
-    // The bar that was still open when the stop moved carries price action
-    // from before it existed; its close is a price after the move, so it is
-    // safe to judge — its earlier low is not. Bars that had already closed
-    // before the move cannot testify about the new level at all.
+    // Bars that had already closed before the last level change cannot testify
+    // about the new level at all. The bar that was open when the level moved is
+    // ambiguous with an intrabar low: its earlier low may belong to the period
+    // before the stop/breakeven existed, so only the price after the change is
+    // used for it (the current tick on a forming bar, the close otherwise).
     if (hasLevelChange && bar.ts + hourMs <= levelChangedMs) continue;
-    // Spot has no resting stop order, so the hard stop is also confirmed by a
-    // CLOSE below it, the same way the trailing stop is. A wick through the
-    // level is not an exit the worker could actually have filled.
-    if (hard > 0 && bar.close <= hard) {
+    const barHasLevelChange = hasLevelChange && bar.ts <= levelChangedMs && bar.ts + hourMs > levelChangedMs;
+    let lowForHard: number;
+    let hardFill: number;
+    if (barHasLevelChange) {
+      const afterChangePrice = forming && hasTick ? tickPrice : bar.close;
+      lowForHard = afterChangePrice;
+      hardFill = afterChangePrice;
+    } else {
+      // Hard stop is a resting stop order: trigger on the intrabar LOW (or the
+      // current tick on the forming bar), not on the hourly close. Waiting for
+      // the close let a losing trade overshoot the stop by a full candle.
+      lowForHard = forming && hasTick ? Math.min(bar.low, tickPrice) : bar.low;
+      hardFill = Math.min(bar.open, hard);
+    }
+    if (hard > 0 && lowForHard <= hard) {
       return {
-        exit: { exit: true, kind: "stop", reason: `Стоп-лосс ${roundPrice(hard)}`, price: roundPrice(bar.close) },
+        exit: { exit: true, kind: "stop", reason: `Стоп-лосс ${roundPrice(hard)}`, price: roundPrice(hardFill) },
         trailing_stop: stop,
         changed,
         partial: null,

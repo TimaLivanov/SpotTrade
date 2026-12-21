@@ -794,7 +794,7 @@ async function runBot(
             result.trades += 1;
             continue;
           }
-          const step = manageAdaptive(completedH4(candles, true), window, exitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
+          const step = manageAdaptive(completedH4(candles, true), window, exitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
           // Persist the highest price seen so far (used for trailing-from-peak).
           const newHighest = position.highest_price != null
@@ -1338,10 +1338,10 @@ async function protectOpenPositions(
         result.trades += 1;
         continue;
       }
-      const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at });
+      const price = candles[candles.length - 1]?.close ?? position.avg_price;
+      const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, position, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
       // Persist the highest price seen so far (used for trailing-from-peak).
-      const price = candles[candles.length - 1]?.close ?? position.avg_price;
       const newHighest = position.highest_price != null
         ? Math.max(position.highest_price, price)
         : price;

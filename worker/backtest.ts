@@ -304,7 +304,8 @@ export async function backtestSymbol(
     const higher = use4h ? higherTrend(trend4h.push(bar)) : null;
 
     // 1. Manage the open position on this bar, exactly like the engine does:
-    //    only bars since the last check, close-confirmed stop, target on high.
+    //    only bars since the last check, intrabar hard stop, close-confirmed
+    //    trailing stop, target on high.
     if (open) {
       // Replay one closed bar per step. `barsSince(window, bar.ts)` is just
       // this bar; using the previous ts also re-scanned the bar we already
