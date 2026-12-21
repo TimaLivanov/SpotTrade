@@ -414,14 +414,12 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
   // on the entry timeframe. The 4h direction is derived from these same bars
   // (aggregateCandles), so the linkage costs no extra exchange request.
   // AdaptiveTrend bots also need BTC/USDT on the same venue (the benchmark for
-  // the 4h direction). Daily bars (relative strength, regime — 30/60-day
-  // ideas) are fetched only for BTC and for coins with open positions: for
-  // other coins a missing daily reading only skips their filters this cycle.
+  // the 4h direction). BTC's daily bars feed relative strength and the market
+  // regime. Daily bars for coins that already have an open position are never
+  // read (entries are skipped while a position is open and exits only use 1h/4h
+  // bars), so they are not fetched — they used to burn the 50-request budget
+  // and leave every bot skipped for lack of budget after each cycle.
   const btc = toCanonicalSymbol("BTC/USDT");
-  const { results: openPositionRows } = await env.DB.prepare(
-    "SELECT symbol FROM positions WHERE status = 'open' AND amount > 0",
-  ).all<{ symbol: string }>();
-  const openPositionSymbols = new Set(openPositionRows.map((row) => toCanonicalSymbol(row.symbol)));
   // Two queues, not one: the entry timeframe is what every bot decides on and
   // what every open position's stop is watched on, so it is fetched first.
   // Daily bars (relative strength, regime) come after, with whatever budget is
@@ -440,7 +438,7 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     if (adaptive && !plan.symbols.includes(btc)) plan.contextSymbols = [btc];
     for (const symbol of [...plan.symbols, ...(plan.contextSymbols ?? [])]) {
       queue(plan.account.exchange, symbol, ENTRY_TIMEFRAME, plan.bot.id);
-      if (adaptive && (symbol === btc || openPositionSymbols.has(symbol))) {
+      if (adaptive && symbol === btc) {
         queue(plan.account.exchange, symbol, DAILY_TIMEFRAME, plan.bot.id);
       }
     }
@@ -933,7 +931,16 @@ async function runBot(
       // into the score, but it never blocks the trade on its own.
       const blocking = config.ai.confirm !== false;
       if (!ai.available) {
-        status = "approved";
+        // Fail closed: a rate-limited / skipped AI call is not a green light.
+        // Approving those entries turned the filter off exactly in the 4h-close
+        // bursts, when several bots signal at once (16 of 23 closed positions
+        // had no AI verdict and lost $30.50 while AI-approved ones stayed positive).
+        if (blocking) {
+          status = "rejected";
+          rejection = `ИИ недоступен — вход пропущен: ${ai.reason}`;
+        } else {
+          status = "approved";
+        }
       } else if (blocking && ai.action === "hold" && ai.confidence >= config.ai.minConfidence) {
         // The model found a named red flag it is confident about. A hold with
         // low confidence is a shrug, not a veto: the setup goes through.
