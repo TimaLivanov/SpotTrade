@@ -352,22 +352,25 @@ export async function aiConfirmSignal(
   }
   try {
     let content: string;
+    // Reasoning models (gpt-oss) spend part of max_tokens on hidden
+    // reasoning; 320 was too tight and truncated the JSON on some setups.
+    // The first call stays small, retries get enough room for reasoning+JSON.
     try {
-      content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 320 });
+      content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 450 });
     } catch (first) {
       // Groq rejects a reply it cannot parse as JSON ("Failed to generate
       // JSON") before we ever see it. One retry in plain text mode, where we
       // extract the object ourselves, recovers most of those.
       const msg = first instanceof Error ? first.message : String(first);
       if (!/json/i.test(msg)) throw first;
-      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 320 });
+      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 900 });
     }
     let parsed = parseJsonObject<any>(content);
     if (!parsed) {
       // A model can answer in prose even in json mode ("ИИ вернул ответ без
       // JSON" wasted the setup until the next tick). One plain-text retry lets
       // parseJsonObject pull the object out; costs one request, not the window.
-      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 320 });
+      content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 900 });
       parsed = parseJsonObject<any>(content);
     }
     if (!parsed) throw new Error("ИИ вернул ответ без JSON");
