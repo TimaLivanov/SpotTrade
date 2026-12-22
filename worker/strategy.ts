@@ -456,6 +456,15 @@ export function evaluateAdaptiveEntry(
   const rsiNow = last(rsi(closes1h, config.indicators.rsi.period));
   if (rsiNow !== null) features.rsi = round(rsiNow, 1);
 
+  // Optional 1h EMA alignment filter (off by default). The adaptive rule only
+  // reads 4h momentum; an entry while the 1h trend is still down (EMA fast
+  // below slow) was buying a dead-cat bounce.
+  const emaFastNow = typeof features.emaFast === "number" ? features.emaFast : null;
+  const emaSlowNow = typeof features.emaSlow === "number" ? features.emaSlow : null;
+  if (p.entryEma === "up" && emaFastNow !== null && emaSlowNow !== null && emaFastNow <= emaSlowNow) {
+    return none(`❌ 1h EMA вниз (${emaFastNow} ≤ ${emaSlowNow}) — вход только по тренду`);
+  }
+
   // The paper decides on its bar's close. Ours is the 4h bar: a setup is
   // evaluated only when the last CLOSED 1h bar completes a 4h bucket, so a
   // stop-out at 14:00 cannot be followed by a re-entry at 15:00 on the same

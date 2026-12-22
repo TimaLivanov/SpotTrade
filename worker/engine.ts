@@ -768,6 +768,19 @@ async function runBot(
   // Daily bars are used as CLOSED days only: the newest daily candle is today's
   // and is still forming, so it is dropped.
   const adaptive = isAdaptiveEngine(config);
+  // Cooldown after a stop-loss: do not re-enter the same coin for N 4h bars.
+  // One query per bot per cycle; stops are recorded in trades.reason.
+  const cooldownBars = adaptive ? Number(config.indicators.adaptive.cooldownStopBars) || 0 : 0;
+  const stopCooldownSymbols = new Set<string>();
+  if (cooldownBars > 0) {
+    const cooldownRows = await env.DB.prepare(
+      "SELECT DISTINCT symbol FROM trades WHERE bot_id = ? AND side = 'sell' AND closed_at >= datetime('now', ?) " +
+        "AND (reason LIKE '%Стоп-лосс%' OR reason LIKE '%Трейлинг-стоп%')",
+    )
+      .bind(bot.id, `-${cooldownBars * 4} hours`)
+      .all<{ symbol: string }>();
+    for (const row of cooldownRows.results || []) stopCooldownSymbols.add(toCanonicalSymbol(row.symbol));
+  }
   const btcCandles = adaptive ? market.get(marketKey(account.exchange, btcSymbol, ENTRY_TIMEFRAME)) : undefined;
   const btcTrend = btcCandles && btcCandles.length >= 120 ? higherTrend(aggregateCandles(btcCandles, TREND_TIMEFRAME)) : null;
   const closedDaily = (symbol: string): number[] | null => {
@@ -926,6 +939,8 @@ async function runBot(
       // Account-level duplicate guard: another bot on this account already
       // holds the coin — the setup is the same risk, skip it before AI/orders.
       if (accountOpenSymbols.has(symbol)) continue;
+      // Cooldown after a stop-loss on this symbol (optional, see config).
+      if (stopCooldownSymbols.has(symbol)) continue;
       // A coin whose profile says "avoid" is not entered: the money waits for a
       // coin that is not falling. An open position above was still managed.
       if (config.kind === "profile" && profileStyle === "avoid") continue;

@@ -706,6 +706,7 @@ export async function backtestPortfolio(
   let config = mergeConfig(rawConfig);
   if (config.kind === "style" && config.style) config = applyStyle(config, config.style);
   const adaptive = isAdaptiveEngine(config);
+  const p_cooldownStopBars = adaptive ? Number(config.indicators.adaptive.cooldownStopBars) || 0 : 0;
   const startBalance = options.startBalance ?? 1000;
   const feePct = options.feePct ?? BACKTEST_FEE_PCT;
   const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
@@ -800,6 +801,7 @@ export async function backtestPortfolio(
     coinDailyAt: (ts: number) => number[] | null;
     pos: OpenPos | null;
     lastSignalBar: number;
+    cooldownUntilIndex: number;
     setups: number;
     chaseSkipped: number;
     blockedBy4h: number;
@@ -820,6 +822,7 @@ export async function backtestPortfolio(
       coinDailyAt: makeDailyCursor(adaptive ? toDaily(candles) : []),
       pos: null,
       lastSignalBar: -1,
+      cooldownUntilIndex: -1,
       setups: 0,
       chaseSkipped: 0,
       blockedBy4h: 0,
@@ -885,6 +888,10 @@ export async function backtestPortfolio(
       confidence: open.confidence,
     });
     st.pos = null;
+    const cooldownBars = adaptive ? Number(config.indicators.adaptive.cooldownStopBars) || 0 : 0;
+    if (kind === "stop" && cooldownBars > 0) {
+      st.cooldownUntilIndex = Math.max(st.cooldownUntilIndex, barIndex + cooldownBars * 4);
+    }
   };
 
   for (let ti = 0; ti < timeline.length; ti += 1) {
@@ -985,6 +992,7 @@ export async function backtestPortfolio(
     // New entries after every exit at this timestamp, in coin order.
     for (const { st, i, bar, window, higher } of active) {
       if (st.pos || openCount >= maxOpen || equity <= startBalance * 0.05) continue;
+      if (adaptive && p_cooldownStopBars > 0 && i < st.cooldownUntilIndex) continue;
       let signal: { stop_loss: number | null; take_profit: number | null; trailing_stop?: number | null; size_factor?: number; confidence: number; reason: string } | null = null;
       if (adaptive) {
         const btc = btcWindow(bar.ts);

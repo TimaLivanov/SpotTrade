@@ -191,6 +191,10 @@ export interface AdaptiveConfig {
   coinMomentumDays: number;
   /** Position size factor while BTC is in the bear regime (paper: longs lose there). */
   bearSizeFactor: number;
+  /** Optional 4h-close count after a stop-loss exit to wait before re-entering the same symbol (0 = off). */
+  cooldownStopBars?: number;
+  /** 1h EMA alignment at entry: "up" = fast EMA above slow; undefined/"off" = off. */
+  entryEma?: "off" | "up";
   /**
    * Use BTC as the market barometer: gate 2 (BTC 4h not down) and gate 5
    * (regime sizing, no longs in a bear regime). false = the coin is judged on

@@ -773,7 +773,7 @@ export async function analyzeBot(
   }
 
   const existingLessons = await listLessons(env, sourceOwner);
-  const payload = {
+  const payload: any = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     stats,
     losing_trades: trades,
@@ -786,6 +786,22 @@ export async function analyzeBot(
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
+  // Groq's fallback model (gpt-oss-20b) has a TPM limit of 8000 tokens and
+  // counts prompt + max_tokens together. Keep the request comfortably below
+  // it: trim bars from the trade contexts, then drop the oldest contexts
+  // (keeping at least 3 so a repeating pattern can still be seen).
+  const payloadChars = (p: any) => JSON.stringify(p).length;
+  const MAX_PAYLOAD_CHARS = 9000; // ≈ 3000 tokens incl. Russian JSON
+  if (payloadChars(payload) > MAX_PAYLOAD_CHARS) {
+    for (const trade of payload.losing_trades) {
+      if (Array.isArray(trade.price_path) && trade.price_path.length > 4) {
+        trade.price_path = trade.price_path.slice(-4);
+      }
+    }
+    while (payloadChars(payload) > MAX_PAYLOAD_CHARS && payload.losing_trades.length > 2) {
+      payload.losing_trades.pop();
+    }
+  }
 
   const content = await groqChat(
     env,
@@ -793,7 +809,7 @@ export async function analyzeBot(
       { role: "system", content: BOT_REVIEW_SYSTEM },
       { role: "user", content: JSON.stringify(payload) },
     ],
-    { json: true, temperature: 0.2, maxTokens: 1800 },
+    { json: true, temperature: 0.2, maxTokens: 1400 },
   );
   const parsed = parseJson<any>(content, {});
   const verdict = ["keep", "tune", "rework"].includes(parsed.verdict) ? parsed.verdict : "tune";
