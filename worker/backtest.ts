@@ -654,6 +654,477 @@ export async function backtestSymbol(
   };
 }
 
+/**
+ * Portfolio replay: every coin walks the same timeline, while equity, the risk
+ * state (drawdown, losing streak, daily loss) and the slot counter are shared
+ * across the whole book. This is the honest version of the per-symbol replay:
+ * live the bot can hold at most `maxPositionQuotePct`-sized slots and the 5th
+ * loss changes the size of the 6th trade.
+ *
+ * Optional execution realism:
+ *  - `makerFillPct` > 0 models the demo/live maker entry: a deterministic
+ *    hash of symbol+minute skips that share of entries, and a filled entry
+ *    pays only the fee (no taker slippage); exits stay taker.
+ *  - `entryFilter` lets a research run emulate the AI filter: return true for
+ *    a setup that the AI would have refused.
+ */
+export interface PortfolioCoin {
+  symbol: string;
+  candles: Candle[];
+}
+
+export interface PortfolioOptions extends Omit<BacktestOptions, "profileStyle"> {
+  /** Deterministic maker entry fill rate, % (0 = every entry fills). */
+  makerFillPct?: number;
+  /** Emulates the AI filter: return true to refuse a setup. */
+  entryFilter?: (ctx: { symbol: string; ts: number; features: Record<string, unknown> | null; reason: string }) => boolean;
+}
+
+export interface PortfolioReport {
+  symbols: string[];
+  trades: BacktestTrade[];
+  stats: BacktestReport["stats"] & { symbols: number; days: number; maker_skipped: number; ai_rejected: number };
+  equity_curve: Array<{ ts: number; equity: number }>;
+}
+
+/** Same deterministic hash as execution.ts dryMakerFills (symbol + minute). */
+function makerFillsAt(symbol: string, ts: number, fillPct: number): boolean {
+  let hash = 2166136261;
+  const text = `${symbol}:${Math.floor(ts / 60_000)}`;
+  for (let i = 0; i < text.length; i += 1) {
+    hash ^= text.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return (hash >>> 0) % 100 < fillPct;
+}
+
+export async function backtestPortfolio(
+  coins: PortfolioCoin[],
+  rawConfig: Partial<StrategyConfig> | StrategyConfig,
+  options: PortfolioOptions = {},
+): Promise<PortfolioReport> {
+  let config = mergeConfig(rawConfig);
+  if (config.kind === "style" && config.style) config = applyStyle(config, config.style);
+  const adaptive = isAdaptiveEngine(config);
+  const startBalance = options.startBalance ?? 1000;
+  const feePct = options.feePct ?? BACKTEST_FEE_PCT;
+  const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
+  const makerFillPct = Math.max(0, Math.min(100, Number(options.makerFillPct) || 0));
+  // A maker entry fills at the signal price (fee only); taker entries pay
+  // slippage on top. `makerFillPct` switches the maker model on.
+  const entryCostPct = makerFillPct > 0 ? feePct : feePct + slippagePct;
+  const exitCostPct = feePct + slippagePct;
+  const use4h = options.use4h !== false;
+  const warmup = options.warmup ?? 120;
+  const maxOpen = config.risk.maxOpenTrades > 0 ? config.risk.maxOpenTrades : Number.POSITIVE_INFINITY;
+  const WINDOW = 300;
+  const DAY = timeframeMs(DAILY_TIMEFRAME);
+  const DAILY_TAIL = 90;
+  const bk = breakoutExitConfig(config);
+
+  const btcByTs = new Map<number, number>();
+  const btcTs: number[] = [];
+  if (adaptive && options.btcCandles) {
+    for (const c of options.btcCandles) {
+      btcByTs.set(c.ts, c.close);
+      btcTs.push(c.ts);
+    }
+  }
+  const btcWindow = (ts: number): Candle[] | null => {
+    if (!btcTs.length) return null;
+    let lo = 0;
+    let hi = btcTs.length - 1;
+    let idx = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (btcTs[mid] <= ts) {
+        idx = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    if (idx < 0) return null;
+    const from = Math.max(0, idx + 1 - WINDOW);
+    const out: Candle[] = [];
+    for (let k = from; k <= idx; k += 1) out.push({ ts: btcTs[k], open: 0, high: 0, low: 0, close: btcByTs.get(btcTs[k]) ?? 0, volume: 0 });
+    return out;
+  };
+  const toDaily = (series: Candle[]): Array<{ ts: number; close: number }> =>
+    aggregateCandles(series, DAILY_TIMEFRAME).map((c) => ({ ts: c.ts, close: c.close }));
+  const makeDailyCursor = (daily: Array<{ ts: number; close: number }>) => {
+    let idx = -1;
+    let tail: number[] = [];
+    return (ts: number): number[] | null => {
+      if (!daily.length) return null;
+      const dayStart = Math.floor(ts / DAY) * DAY;
+      while (idx + 1 < daily.length && daily[idx + 1].ts < dayStart) {
+        idx += 1;
+        tail.push(daily[idx].close);
+        if (tail.length > DAILY_TAIL) tail.shift();
+      }
+      return tail.length ? tail : null;
+    };
+  };
+  const btcDailyAt = makeDailyCursor(adaptive && options.btcCandles ? toDaily(options.btcCandles) : []);
+
+  interface OpenPos {
+    entryIndex: number;
+    entry_ts: number;
+    entry_price: number;
+    initial_stop_loss: number;
+    initial_take_profit: number | null;
+    stop_loss: number;
+    take_profit: number | null;
+    trailing_stop: number | null;
+    amount: number;
+    cost: number;
+    initial_amount: number;
+    invested: number;
+    highest: number;
+    partial_done: boolean;
+    partial_gross: number;
+    partial_net: number;
+    partial_fees: number;
+    partial_reason: string | null;
+    entry_reason: string;
+    confidence: number;
+    break_level: number;
+    break_below: number;
+    entryFeePct: number;
+  }
+  interface CoinState {
+    symbol: string;
+    candles: Candle[];
+    trend4h: TrendAggregator;
+    coinDailyAt: (ts: number) => number[] | null;
+    pos: OpenPos | null;
+    lastSignalBar: number;
+    setups: number;
+    chaseSkipped: number;
+    blockedBy4h: number;
+    next: number;
+    latestClose: number;
+  }
+
+  const states: CoinState[] = [];
+  for (const coin of coins) {
+    const candles = coin.candles;
+    if (candles.length <= warmup) continue;
+    const trend4h = new TrendAggregator(TREND_TIMEFRAME);
+    for (let k = 0; k < warmup && k < candles.length; k += 1) trend4h.push(candles[k]);
+    states.push({
+      symbol: coin.symbol,
+      candles,
+      trend4h,
+      coinDailyAt: makeDailyCursor(adaptive ? toDaily(candles) : []),
+      pos: null,
+      lastSignalBar: -1,
+      setups: 0,
+      chaseSkipped: 0,
+      blockedBy4h: 0,
+      next: warmup,
+      latestClose: candles[warmup - 1]?.close ?? 0,
+    });
+  }
+
+  const tsSet = new Set<number>();
+  for (const st of states) {
+    for (let i = warmup; i < st.candles.length; i += 1) tsSet.add(st.candles[i].ts);
+  }
+  const timeline = Array.from(tsSet).sort((a, b) => a - b);
+
+  let equity = startBalance;
+  let peak = equity;
+  let maxDrawdown = 0;
+  const riskState = { peak: startBalance, consecutiveLosses: 0, dailyLoss: 0, dayKey: "" };
+  const trades: BacktestTrade[] = [];
+  const curve: Array<{ ts: number; equity: number }> = [];
+  let openCount = 0;
+  let openCost = 0;
+  let makerSkipped = 0;
+  let aiRejected = 0;
+
+  const closePosition = (st: CoinState, barTs: number, barIndex: number, price: number, kind: BacktestTrade["exit_kind"], reason: string) => {
+    const open = st.pos!;
+    const proceeds = open.amount * price;
+    const fees = open.cost * (entryCostPct / 100) + proceeds * (exitCostPct / 100);
+    const pnl = proceeds - open.cost;
+    const net = pnl - fees;
+    const totalPnl = open.partial_gross + pnl;
+    const totalNet = open.partial_net + net;
+    const totalFees = open.partial_fees + fees;
+    equity += net;
+    openCost = Math.max(0, openCost - open.cost);
+    openCount -= 1;
+    if (equity > riskState.peak) riskState.peak = equity;
+    riskState.consecutiveLosses = totalNet < 0 ? riskState.consecutiveLosses + 1 : 0;
+    if (totalNet < 0) {
+      riskState.dayKey = new Date(barTs).toISOString().slice(0, 10);
+      riskState.dailyLoss += Math.abs(totalNet);
+    }
+    trades.push({
+      symbol: st.symbol,
+      entry_ts: open.entry_ts,
+      exit_ts: barTs,
+      entry_price: open.entry_price,
+      exit_price: price,
+      stop_loss: open.initial_stop_loss,
+      take_profit: open.initial_take_profit ?? 0,
+      trailing_stop: open.trailing_stop ?? 0,
+      amount: open.initial_amount,
+      cost: round(open.invested, 2),
+      pnl: round(totalPnl, 4),
+      net_pnl: round(totalNet, 4),
+      pnl_pct: round((totalNet / open.invested) * 100, 2),
+      fees: round(totalFees, 4),
+      bars: barIndex - open.entryIndex,
+      entry_reason: open.entry_reason,
+      exit_reason: open.partial_reason ? `${open.partial_reason}; остаток: ${reason}` : reason,
+      exit_kind: kind,
+      confidence: open.confidence,
+    });
+    st.pos = null;
+  };
+
+  for (let ti = 0; ti < timeline.length; ti += 1) {
+    const ts = timeline[ti];
+    const active: Array<{ st: CoinState; i: number; bar: Candle; window: Candle[]; higher: ReturnType<typeof higherTrend> | null }> = [];
+
+    // Advance every coin that has a bar at this timestamp and manage its position.
+    for (const st of states) {
+      if (st.next >= st.candles.length || st.candles[st.next].ts !== ts) continue;
+      const i = st.next;
+      st.next += 1;
+      const bar = st.candles[i];
+      const from = Math.max(0, i + 1 - WINDOW);
+      const window = st.candles.slice(from, i + 1);
+      const higher = use4h ? higherTrend(st.trend4h.push(bar)) : null;
+      st.latestClose = bar.close;
+      active.push({ st, i, bar, window, higher });
+
+      const open = st.pos;
+      if (!open) continue;
+      const sinceWindow = barsSince(window, bar.ts);
+      let exit: ExitDecision | null = null;
+      let partial: { ratio: number; newStop: number; newTrailing: number } | null = null;
+      if (bk && open.break_level > 0) {
+        const bstep = breakoutStep(sinceWindow, open.break_below, open.break_level, bk);
+        open.break_below = bstep.below;
+        if (bstep.exit) exit = bstep.exit;
+      }
+      if (!exit) {
+        if (adaptive) {
+          open.highest = Math.max(open.highest, bar.close);
+          const step = manageAdaptive(completedH4(window), sinceWindow, config, {
+            avg_price: open.entry_price,
+            stop_loss: open.stop_loss,
+            take_profit: open.take_profit,
+            trailing_stop: open.trailing_stop,
+            partial_exit_done: open.partial_done ? 1 : 0,
+            highest_price: open.highest,
+            opened_at: open.entry_ts,
+            entry_fee_pct: open.entryFeePct,
+          });
+          if (step.changed && step.trailing_stop !== null) open.trailing_stop = step.trailing_stop;
+          if (step.partial) {
+            partial = step.partial;
+            exit = step.exit;
+          } else {
+            exit = step.exit;
+          }
+        } else {
+          const step = manageClassic(window, sinceWindow, config, {
+            amount: open.amount,
+            avg_price: open.entry_price,
+            stop_loss: open.stop_loss,
+            take_profit: open.take_profit,
+            trailing_stop: open.trailing_stop,
+            partial_exit_done: open.partial_done ? 1 : 0,
+            highest_price: open.highest,
+            opened_at: open.entry_ts,
+          });
+          if (step.partial) {
+            partial = step.partial;
+            exit = step.exit;
+            if (step.partial.highest > open.highest) open.highest = step.partial.highest;
+          } else {
+            if (step.changed && step.stop_loss !== null) {
+              open.stop_loss = step.stop_loss;
+              if (step.trailing_stop !== null) open.trailing_stop = step.trailing_stop;
+            }
+            if (step.highest_price !== null) open.highest = step.highest_price;
+            exit = step.exit;
+          }
+        }
+      }
+      if (partial && exit) {
+        const soldAmount = open.amount * partial.ratio;
+        const soldCost = open.cost * partial.ratio;
+        const proceeds = soldAmount * exit.price;
+        const fees = soldCost * (entryCostPct / 100) + proceeds * (exitCostPct / 100);
+        const gross = proceeds - soldCost;
+        const net = gross - fees;
+        open.partial_gross += gross;
+        open.partial_fees += fees;
+        open.partial_net += net;
+        open.partial_reason = exit.reason;
+        open.partial_done = true;
+        open.amount -= soldAmount;
+        open.cost -= soldCost;
+        openCost = Math.max(0, openCost - soldCost);
+        open.stop_loss = partial.newStop;
+        open.trailing_stop = partial.newTrailing;
+        equity += net;
+        if (equity > riskState.peak) riskState.peak = equity;
+      } else if (exit?.exit) {
+        closePosition(st, bar.ts, i, exit.price, exit.kind === "none" ? "indicator" : exit.kind, exit.reason);
+      }
+    }
+
+    // New entries after every exit at this timestamp, in coin order.
+    for (const { st, i, bar, window, higher } of active) {
+      if (st.pos || openCount >= maxOpen || equity <= startBalance * 0.05) continue;
+      let signal: { stop_loss: number | null; take_profit: number | null; trailing_stop?: number | null; size_factor?: number; confidence: number; reason: string } | null = null;
+      if (adaptive) {
+        const btc = btcWindow(bar.ts);
+        const btcTrend = use4h && btc && btc.length >= 120 ? higherTrend(aggregateCandles(btc, TREND_TIMEFRAME)) : null;
+        const evaluation = evaluateAdaptiveEntry(st.symbol, window, config, higher, {
+          btcTrend,
+          dailyCloses: st.coinDailyAt(bar.ts),
+          btcDailyCloses: btcDailyAt(bar.ts),
+        });
+        signal = evaluation.signal;
+        if (signal && options.entryFilter?.({ symbol: st.symbol, ts: bar.ts, features: evaluation.features as Record<string, unknown>, reason: signal.reason })) {
+          aiRejected += 1;
+          signal = null;
+        }
+      } else {
+        signal = (await evaluateEntry(st.symbol, window, config, higher, options.env)).signal;
+      }
+      if (!signal) {
+        if (use4h && higher?.trend === "down" && !adaptive) {
+          const bare = await evaluateEntry(st.symbol, window, config, null, options.env);
+          if (bare.signal) st.blockedBy4h += 1;
+        }
+        continue;
+      }
+      if (isChasingEntry(window, (config.entry as { maxChasePct?: number }).maxChasePct)) {
+        st.chaseSkipped += 1;
+        continue;
+      }
+      st.setups += 1;
+      if (i === st.lastSignalBar) continue;
+      st.lastSignalBar = i;
+      if (makerFillPct > 0 && !makerFillsAt(st.symbol, bar.ts, makerFillPct)) {
+        makerSkipped += 1;
+        continue;
+      }
+      const entry = bar.close;
+      const levels = adaptive
+        ? { stop_loss: Number(signal.stop_loss), take_profit: Number(signal.take_profit) }
+        : await protectiveLevels(window, config, entry, {}, options.env, st.symbol);
+      const cost = sizeLikeLive(
+        equity,
+        entry,
+        levels.stop_loss,
+        config,
+        adaptive ? Math.max(0, Math.min(1, Number(signal.size_factor ?? 1))) : 1,
+        openCost,
+        openCount,
+        riskState,
+        bar.ts,
+      );
+      if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
+        openCount += 1;
+        openCost += cost;
+        const brk = entryBreakout(window, bar.ts, entry, bk);
+        const stopForExit = brk ? brk.emergencyStop : levels.stop_loss;
+        st.pos = {
+          entryIndex: i,
+          entry_ts: bar.ts,
+          entry_price: entry,
+          initial_stop_loss: stopForExit,
+          initial_take_profit: levels.take_profit,
+          stop_loss: stopForExit,
+          take_profit: levels.take_profit,
+          trailing_stop: adaptive ? Number(signal.trailing_stop ?? levels.stop_loss) : null,
+          amount: cost / entry,
+          cost,
+          initial_amount: cost / entry,
+          invested: cost,
+          highest: entry,
+          partial_done: false,
+          partial_gross: 0,
+          partial_net: 0,
+          partial_fees: 0,
+          partial_reason: null,
+          entry_reason: signal.reason,
+          confidence: signal.confidence,
+          break_level: brk ? brk.level : 0,
+          break_below: 0,
+          entryFeePct: entryCostPct,
+        };
+      }
+    }
+
+    // Mark the whole book to market.
+    let mark = equity;
+    for (const st of states) {
+      if (st.pos) mark += (st.latestClose - st.pos.entry_price) * st.pos.amount;
+    }
+    if (mark > peak) peak = mark;
+    const dd = peak > 0 ? ((peak - mark) / peak) * 100 : 0;
+    if (dd > maxDrawdown) maxDrawdown = dd;
+    if (ti % 6 === 0 || ti === timeline.length - 1) curve.push({ ts, equity: round(mark, 2) });
+  }
+
+  // Close whatever is still open at each coin's last bar.
+  for (const st of states) {
+    if (!st.pos) continue;
+    const lastBar = st.candles[st.candles.length - 1];
+    closePosition(st, lastBar.ts, st.candles.length - 1, lastBar.close, "end", "Конец периода (позиция закрыта по последней цене)");
+  }
+
+  const wins = trades.filter((t) => t.net_pnl > 0);
+  const losses = trades.filter((t) => t.net_pnl <= 0);
+  const grossWin = wins.reduce((s, t) => s + t.net_pnl, 0);
+  const grossLoss = Math.abs(losses.reduce((s, t) => s + t.net_pnl, 0));
+  const netTotal = trades.reduce((s, t) => s + t.net_pnl, 0);
+  const feesTotal = trades.reduce((s, t) => s + t.fees, 0);
+  const avg = (xs: number[]) => (xs.length ? xs.reduce((s, x) => s + x, 0) / xs.length : 0);
+  const from = Math.min(...states.map((st) => st.candles[warmup]?.ts ?? st.candles[0]?.ts ?? 0));
+  const to = Math.max(...states.map((st) => st.candles[st.candles.length - 1]?.ts ?? 0));
+  trades.sort((a, b) => a.entry_ts - b.entry_ts);
+  return {
+    symbols: states.map((st) => st.symbol),
+    trades,
+    stats: {
+      symbols: states.length,
+      days: Number.isFinite(from) && Number.isFinite(to) ? Math.max(1, Math.round((to - from) / DAY_MS)) : 0,
+      trades: trades.length,
+      wins: wins.length,
+      losses: losses.length,
+      win_rate: trades.length ? round((wins.length / trades.length) * 100, 1) : 0,
+      gross_pnl: round(trades.reduce((s, t) => s + t.pnl, 0), 2),
+      fees: round(feesTotal, 2),
+      net_pnl: round(netTotal, 2),
+      net_pnl_pct: round((netTotal / startBalance) * 100, 2),
+      max_drawdown_pct: round(maxDrawdown, 2),
+      avg_bars: Math.round(avg(trades.map((t) => t.bars))),
+      avg_win_pct: round(avg(wins.map((t) => t.pnl_pct)), 2),
+      avg_loss_pct: round(avg(losses.map((t) => t.pnl_pct)), 2),
+      profit_factor: grossLoss > 0 ? round(grossWin / grossLoss, 2) : null,
+      blocked_by_4h: states.reduce((s, st) => s + st.blockedBy4h, 0),
+      setups: states.reduce((s, st) => s + st.setups, 0),
+      chase_skipped: states.reduce((s, st) => s + st.chaseSkipped, 0),
+      maker_skipped: makerSkipped,
+      ai_rejected: aiRejected,
+    },
+    equity_curve: curve,
+  };
+}
+
 /** Merge per-symbol reports into one portfolio view (equity is shared, not per symbol). */
 export function summarizeBacktest(reports: BacktestReport[], startBalance: number): {
   stats: BacktestReport["stats"] & { symbols: number; days: number };
