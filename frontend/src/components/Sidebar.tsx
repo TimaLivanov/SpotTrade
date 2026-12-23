@@ -2,38 +2,9 @@
 
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import {
-  Activity,
-  Bot,
-  BrainCircuit,
-  ChevronRight,
-  History,
-  Layers,
-  LifeBuoy,
-  PlugZap,
-  Settings,
-  Wallet,
-  type LucideIcon,
-} from "lucide-react";
+import { Activity, ChevronRight } from "lucide-react";
 import { cn } from "@/lib/utils";
-
-interface NavItem {
-  href: string;
-  label: string;
-  icon: LucideIcon;
-  badge?: string;
-}
-
-const navigation: NavItem[] = [
-  { href: "/", label: "Обзор", icon: Activity },
-  { href: "/bots", label: "Боты", icon: Bot },
-  { href: "/strategies", label: "Стратегии", icon: Layers },
-  { href: "/backtest", label: "Бэктест", icon: History },
-  { href: "/portfolio", label: "Портфель", icon: Wallet },
-  { href: "/ai", label: "ИИ-аналитик", icon: BrainCircuit },
-  { href: "/exchanges", label: "Биржи", icon: PlugZap },
-  { href: "/settings", label: "Настройки", icon: Settings },
-];
+import { NAV_ITEMS, isNavActive } from "@/lib/navigation";
 
 export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
   const pathname = usePathname();
@@ -56,15 +27,15 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
         <p className="mb-3 px-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-[#5c6980]">
           Рабочее пространство
         </p>
-        {navigation.map((item) => {
-          const active =
-            item.href === "/" ? pathname === "/" : pathname.startsWith(item.href);
+        {NAV_ITEMS.map((item) => {
+          const active = isNavActive(pathname, item.href);
           const Icon = item.icon;
           return (
             <Link
               key={item.href}
               href={item.href}
               onClick={onNavigate}
+              aria-current={active ? "page" : undefined}
               className={cn(
                 "group flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] font-medium transition-colors",
                 active
@@ -74,34 +45,10 @@ export function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
             >
               <Icon size={17} strokeWidth={active ? 2.2 : 1.8} />
               <span className="flex-1">{item.label}</span>
-              {item.badge ? (
-                <span
-                  className={cn(
-                    "rounded-md px-1.5 py-0.5 text-[10px] font-semibold",
-                    active ? "bg-accent/15 text-accent" : "bg-white/5 text-[#718097]",
-                  )}
-                >
-                  {item.badge}
-                </span>
-              ) : null}
               {active ? <ChevronRight size={14} className="text-accent/70" /> : null}
             </Link>
           );
         })}
-
-        <p className="mb-3 mt-8 px-3 text-[10px] font-semibold uppercase tracking-[0.18em] text-[#5c6980]">
-          Справка
-        </p>
-        <a
-          href="https://github.com/TimaLivanov/SpotTrade"
-          target="_blank"
-          rel="noreferrer"
-          className="flex items-center gap-3 rounded-lg px-3 py-2.5 text-[13px] font-medium text-muted transition-colors hover:bg-white/[0.04] hover:text-slate-100"
-        >
-          <LifeBuoy size={17} strokeWidth={1.8} />
-          <span className="flex-1">Документация</span>
-          <ChevronRight size={14} className="text-[#526078]" />
-        </a>
       </nav>
 
       <div className="p-3">

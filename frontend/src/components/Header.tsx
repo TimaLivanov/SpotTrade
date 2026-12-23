@@ -1,29 +1,14 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { usePathname, useRouter } from "next/navigation";
-import { LogOut, Server } from "lucide-react";
+import { useRouter } from "next/navigation";
+import { Activity, LogOut, Server } from "lucide-react";
 import { api, getApiBaseUrl, setToken } from "@/lib/api";
 import type { TradingModeState } from "@/lib/types";
 import { cn } from "@/lib/utils";
 
-const titles: Record<string, string> = {
-  "/": "Обзор",
-  "/bots": "Торговые боты",
-  "/backtest": "Бэктест",
-  "/exchanges": "Биржевые аккаунты",
-  "/portfolio": "Портфель",
-  "/ai": "ИИ-аналитик",
-  "/charts": "Графики",
-  "/signals": "Разбор сигналов",
-  "/settings": "Настройки",
-  "/help": "Как работает приложение",
-};
-
 export function Header() {
-  const pathname = usePathname();
   const router = useRouter();
-  const title = titles[pathname] ?? "Рабочее пространство";
   const apiHost = getApiBaseUrl().replace(/^https?:\/\//, "").split("/")[0];
   const [mode, setMode] = useState<TradingModeState | null>(null);
 
@@ -40,7 +25,7 @@ export function Header() {
     return () => {
       cancelled = true;
     };
-  }, [pathname]);
+  }, []);
 
   function logout() {
     setToken(null);
@@ -51,15 +36,14 @@ export function Header() {
 
   return (
     <header className="safe-top sticky top-0 z-30 border-b border-line bg-canvas/90 backdrop-blur-xl">
-      <div className="mx-auto flex h-14 w-full max-w-[1100px] items-center gap-3 px-4 sm:px-6 lg:px-8">
-        <div className="min-w-0 flex-1">
-          <div className="flex items-center gap-2 text-[10px] text-muted">
-            <span>Терминал</span>
-            <span className="text-[#465268]">/</span>
-            <span className="truncate">{title}</span>
-          </div>
-          <p className="truncate text-sm font-semibold text-white">{title}</p>
+      <div className="mx-auto flex h-12 w-full max-w-[1180px] items-center gap-3 px-4 sm:px-6 lg:px-8">
+        <div className="flex min-w-0 flex-1 items-center gap-2 lg:hidden">
+          <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-gradient-to-br from-accent to-emerald-700 text-[#04120d]">
+            <Activity size={15} strokeWidth={2.4} />
+          </span>
+          <span className="text-xs font-bold tracking-[0.14em] text-white">VERTEX</span>
         </div>
+        <div className="hidden flex-1 lg:block" />
 
         <span
           className={cn(

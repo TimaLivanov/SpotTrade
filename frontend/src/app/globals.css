@@ -103,3 +103,10 @@ body {
   padding-bottom: calc(96px + env(safe-area-inset-bottom));
 }
 
+/* Desktop: the sidebar replaces the fixed bottom bar. */
+@media (min-width: 1024px) {
+  .app-content {
+    padding-bottom: 40px;
+  }
+}
+

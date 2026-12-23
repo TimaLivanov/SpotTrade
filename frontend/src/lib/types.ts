@@ -766,6 +766,7 @@ export type NewsSentiment = "positive" | "neutral" | "negative";
 export interface NewsEvent {
   id: string;
   title: string;
+  title_ru?: string;
   source: string;
   published_at: number;
   impact: NewsImpact;

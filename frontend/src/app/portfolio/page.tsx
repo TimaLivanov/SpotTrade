@@ -289,7 +289,7 @@ export default function PortfolioPage() {
       const removed = result.removed ?? {};
       setNotice({
         tone: "success",
-        text: `Статистика очищена: сделок ${removed.trades ?? 0}, позиций ${removed.positions ?? 0}, сигналов ${removed.signals ?? 0}, событий ${removed.events ?? 0}. Стратегии, боты и настройки на месте.`,
+        text: `Статистика очищена: сделок ${removed.trades ?? 0}, позиций ${removed.positions ?? 0}, сигналов ${removed.signals ?? 0}, событий ${removed.events ?? 0}, разборов ${removed.trade_reviews ?? 0}, журнал автоулучшений ${removed.strategy_improvements ?? 0}. Стратегии, боты, биржи и настройки на месте.`,
       });
       setConfirmWipe(false);
       setWipeText("");
@@ -830,7 +830,7 @@ export default function PortfolioPage() {
             setWipeText("");
           }}
           title="Очистить всю статистику?"
-          description="Будут удалены все сделки, позиции, сигналы, разборы сделок, уроки и журнал событий. Счётчик PnL обнулится, нумерация сделок начнётся с #1. Стратегии, боты, биржевые аккаунты и настройки останутся."
+          description="Будут удалены ВСЕ данные торговли и аналитики: сделки, позиции, сигналы, события, разборы сделок, уроки, предложения и версии стратегий, анализы ботов, журнал автоулучшений и история переключений стратегий. Счётчик PnL обнулится, нумерация сделок начнётся с #1. Стратегии, боты, биржевые аккаунты, настройки и кэш свечей останутся."
           footer={
             <>
               <Button

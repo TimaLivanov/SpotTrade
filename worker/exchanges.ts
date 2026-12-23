@@ -320,17 +320,28 @@ export interface Credentials {
   passphrase: string;
 }
 
+function decryptLegacyOrEmpty(value: unknown, env: Env): Promise<string> {
+  const text = typeof value === "string" ? value : "";
+  if (!text) return Promise.resolve("");
+  // Rows created by older builds stored the ciphertext in the legacy column.
+  if (text.includes(".")) {
+    return decryptSecret(text, env.ENCRYPTION_KEY).catch(() => text);
+  }
+  return Promise.resolve(text);
+}
+
 export async function credentialsOf(account: ExchangeAccount, env: Env): Promise<Credentials> {
-  const legacyKey = (account as any).api_key as string | undefined;
-  const legacySecret = (account as any).api_secret as string | undefined;
+  const anyAccount = account as any;
   return {
     apiKey: account.api_key_enc
       ? await decryptSecret(account.api_key_enc, env.ENCRYPTION_KEY)
-      : legacyKey || "",
+      : await decryptLegacyOrEmpty(anyAccount.api_key, env),
     apiSecret: account.api_secret_enc
       ? await decryptSecret(account.api_secret_enc, env.ENCRYPTION_KEY)
-      : legacySecret || "",
-    passphrase: await decryptSecret(account.passphrase_enc, env.ENCRYPTION_KEY),
+      : await decryptLegacyOrEmpty(anyAccount.api_secret, env),
+    passphrase: account.passphrase_enc
+      ? await decryptSecret(account.passphrase_enc, env.ENCRYPTION_KEY)
+      : await decryptLegacyOrEmpty(anyAccount.passphrase, env),
   };
 }
 

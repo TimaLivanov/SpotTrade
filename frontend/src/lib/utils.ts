@@ -25,10 +25,13 @@ export function formatAmount(value: number): string {
   return new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 6 }).format(value);
 }
 
+const MoscowDate = (options: Intl.DateTimeFormatOptions) =>
+  new Intl.DateTimeFormat("ru-RU", { ...options, timeZone: "Europe/Moscow" });
+
 export function formatDate(value: string): string {
   const date = new Date(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
   if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat("ru-RU", {
+  return MoscowDate({
     day: "2-digit",
     month: "2-digit",
     hour: "2-digit",
@@ -40,7 +43,7 @@ export function formatDate(value: string): string {
 export function formatDay(value: string): string {
   const date = new Date(value.includes("T") ? value : `${value.replace(" ", "T")}Z`);
   if (Number.isNaN(date.getTime())) return "—";
-  return new Intl.DateTimeFormat("ru-RU", {
+  return MoscowDate({
     day: "2-digit",
     month: "2-digit",
     year: "numeric",

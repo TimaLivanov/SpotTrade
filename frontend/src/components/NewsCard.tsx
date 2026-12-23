@@ -87,6 +87,7 @@ export function NewsCard({ refreshMs = 300_000 }: { refreshMs?: number }) {
 
   const digest = data?.digest ?? null;
   const events: NewsEvent[] = digest?.events ?? [];
+  const analysisError = data?.analysis_error || null;
 
   return (
     <Card>
@@ -119,6 +120,11 @@ export function NewsCard({ refreshMs = 300_000 }: { refreshMs?: number }) {
         />
       ) : (
         <div className="space-y-4 p-5">
+          {error || analysisError ? (
+            <p className="rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-[11px] leading-relaxed text-amber-200">
+              {error || `Сводка не обновилась: ${analysisError}`}
+            </p>
+          ) : null}
           <div className="flex flex-wrap items-center gap-2">
             <Badge tone={SENTIMENT[digest.sentiment].tone} dot>
               Фон: {SENTIMENT[digest.sentiment].label}
@@ -149,7 +155,9 @@ export function NewsCard({ refreshMs = 300_000 }: { refreshMs?: number }) {
                       {event.assets.length ? event.assets.join(", ") : "MARKET"}
                     </span>
                   </div>
-                  <p className="text-sm font-medium leading-snug text-slate-100">{event.title}</p>
+                  <p className="text-sm font-medium leading-snug text-slate-100" title={event.title}>
+                    {event.title_ru || event.title}
+                  </p>
                   {event.effect ? (
                     <p className="text-xs leading-relaxed text-slate-300">
                       <span className="text-muted">На что влияет: </span>

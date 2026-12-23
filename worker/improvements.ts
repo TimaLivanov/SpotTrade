@@ -99,6 +99,21 @@ function dbTimeMs(value: unknown): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+/** Turns raw model/provider failures into a short readable reason. */
+function humanizeImprovementError(message: string): string {
+  const text = String(message || "").trim();
+  if (/request too large|tokens per min|\bTPM\b|rate.?limit|429|too many requests/i.test(text)) {
+    return "ИИ временно недоступен: превышен лимит запросов Groq (tokens per minute). Попробуем позже, сделки не потеряны.";
+  }
+  if (/timeout|timed out|aborted/i.test(text)) {
+    return "ИИ не ответил вовремя (таймаут запроса). Попробуем позже.";
+  }
+  if (/ENCRYPTION_KEY|GROQ_API_KEY|not configured/i.test(text)) {
+    return `Ошибка настройки сервера: ${text}`;
+  }
+  return text || "Неизвестная ошибка";
+}
+
 /** Removes a trailing « · улучш. ИИ #N» from a bot name. */
 function stripImprovementSuffix(name: string): string {
   const base = String(name || "").replace(/\s*·\s*улучш\. ИИ #\d+\s*$/, "").trim();
@@ -818,7 +833,8 @@ export async function runAutoImprovements(
         if (view) summary.created.push(view);
       }
     } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
+      const raw = cause instanceof Error ? cause.message : String(cause);
+      const message = humanizeImprovementError(raw);
       await env.DB.prepare(
         "UPDATE strategy_improvements SET status = 'failed', note = ? WHERE id = ?",
       )

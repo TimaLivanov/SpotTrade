@@ -4,6 +4,7 @@ import { useEffect, useState, type ReactNode } from "react";
 import { usePathname, useRouter } from "next/navigation";
 import { getToken } from "@/lib/api";
 import { Header } from "./Header";
+import { Sidebar } from "./Sidebar";
 import { BottomNav } from "./BottomNav";
 
 interface TelegramWebApp {
@@ -68,13 +69,18 @@ export function AppShell({ children }: { children: ReactNode }) {
 
   return (
     <div className="app-scroll bg-canvas">
-      <div className="flex min-h-full flex-col">
+      <div className="flex min-h-full flex-col lg:pl-60">
         <Header />
-        <main className="app-content mx-auto w-full max-w-[1100px] flex-1 px-4 pt-3 sm:px-6 lg:px-8">
+        <main className="app-content mx-auto w-full max-w-[1180px] flex-1 px-4 pt-3 sm:px-6 lg:px-8">
           {children}
         </main>
       </div>
-      <BottomNav />
+      <aside className="hidden lg:fixed lg:inset-y-0 lg:left-0 lg:z-40 lg:block lg:w-60">
+        <Sidebar />
+      </aside>
+      <div className="lg:hidden">
+        <BottomNav />
+      </div>
     </div>
   );
 }

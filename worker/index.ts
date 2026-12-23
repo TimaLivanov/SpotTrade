@@ -125,6 +125,52 @@ function error(message: string, status = 400): Response {
   });
 }
 
+/**
+ * Public view of an exchange row: credentials are never returned, only a
+ * masked hint of the API key for the UI.
+ */
+async function exchangePublicView(row: any, env: Env): Promise<any> {
+  const { api_key, api_secret, passphrase, api_key_enc, api_secret_enc, passphrase_enc, ...rest } = row || {};
+  let hint = "";
+  const encrypted = api_key_enc || (typeof api_key === "string" && api_key.includes(".") ? api_key : "");
+  if (encrypted) {
+    try {
+      hint = maskSecret(await decryptSecret(String(encrypted), env.ENCRYPTION_KEY));
+    } catch {
+      hint = "";
+    }
+  } else if (typeof api_key === "string" && api_key) {
+    hint = maskSecret(api_key);
+  }
+  return { ...rest, api_key_hint: hint };
+}
+
+async function verifyAndStoreExchange(
+  env: Env,
+  row: any,
+): Promise<{ verified: boolean; balance_quote: number | null; warning: string | null; row: any }> {
+  const account = row as ExchangeAccount;
+  let balance: number | null = null;
+  let warning: string | null = null;
+  try {
+    balance = await fetchBalance(account, env);
+  } catch (cause) {
+    warning = cause instanceof Error ? cause.message : String(cause || "Не удалось проверить ключи");
+  }
+  const lastError = warning ? warning.slice(0, 300) : null;
+  await env.DB.prepare(
+    "UPDATE exchanges SET balance_quote = ?, last_error = ?, last_check = CURRENT_TIMESTAMP WHERE id = ?",
+  )
+    .bind(balance, lastError, account.id)
+    .run()
+    .catch(() => undefined);
+  const fresh = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
+    .bind(account.id)
+    .first<any>()
+    .catch(() => null);
+  return { verified: !warning, balance_quote: balance, warning, row: fresh || { ...row, balance_quote: balance, last_error: lastError } };
+}
+
 function json(data: any, status = 200): Response {
   return new Response(JSON.stringify(data), {
     status,
@@ -1052,19 +1098,8 @@ export default {
       if (path === "/api/v1/exchanges" && method === "GET") {
         const { results } = await env.DB.prepare("SELECT * FROM exchanges ORDER BY id").all<any>();
         // Never ship stored credentials (even encrypted) in the list response:
-        // the UI only needs the account metadata.
-        const safe = (results || []).map((row: any) => {
-          const {
-            api_key,
-            api_secret,
-            passphrase,
-            api_key_enc,
-            api_secret_enc,
-            passphrase_enc,
-            ...rest
-          } = row;
-          return rest;
-        });
+        // the UI only needs the account metadata and a masked key hint.
+        const safe = await Promise.all((results || []).map((row: any) => exchangePublicView(row, env)));
         return json(safe);
       }
 
@@ -1076,28 +1111,34 @@ export default {
         if (!account) return error("Exchange account not found", 404);
         try {
           const balance = await fetchBalance(account, env);
+          await env.DB.prepare(
+            "UPDATE exchanges SET balance_quote = ?, last_error = NULL, last_check = CURRENT_TIMESTAMP WHERE id = ?",
+          )
+            .bind(balance, id)
+            .run()
+            .catch(() => undefined);
           return json({ id, balance, quote: "USDT" });
         } catch (cause) {
-          return error(cause instanceof Error ? cause.message : "Не удалось получить баланс", 502);
+          const message = cause instanceof Error ? cause.message : "Не удалось получить баланс";
+          await env.DB.prepare(
+            "UPDATE exchanges SET last_error = ?, last_check = CURRENT_TIMESTAMP WHERE id = ?",
+          )
+            .bind(message.slice(0, 300), id)
+            .run()
+            .catch(() => undefined);
+          return error(message, 502);
         }
       }
 
-      if (path.match(/^\/api\/v1\/exchanges\/(\d+)$/)) {
+      if (path.match(/^\/api\/v1\/exchanges\/(\d+)$/) && method === "GET") {
         const id = Number(path.match(/^\/api\/v1\/exchanges\/(\d+)$/)?.[1]);
         const account = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
           .bind(id)
           .first<any>();
         if (!account) return error("Exchange account not found", 404);
-        
         // Credentials are never returned by the API: the UI only needs the
-        // account metadata (list and single-account views alike).
-        delete account.api_key;
-        delete account.api_secret;
-        delete account.passphrase;
-        delete account.api_key_enc;
-        delete account.api_secret_enc;
-        delete account.passphrase_enc;
-        return json(account);
+        // account metadata and a masked key hint.
+        return json(await exchangePublicView(account, env));
       }
 
       if (path === "/api/v1/exchanges" && method === "POST") {
@@ -1110,25 +1151,29 @@ export default {
           api_key?: string;
           api_secret?: string;
           passphrase?: string;
+          is_testnet?: boolean;
           testnet?: boolean;
           is_active?: boolean;
         };
         if (!body.name || !body.exchange || !body.api_key || !body.api_secret) {
           return error("Missing required fields");
         }
-        
-        // Encrypt sensitive data
+        if (!["bybit", "binance", "okx", "mexc"].includes(String(body.exchange))) {
+          return error("Unsupported exchange", 400);
+        }
+
+        // Encrypt sensitive data into dedicated *_enc columns; the legacy
+        // plaintext columns stay empty.
         const keyEnc = await encryptSecret(String(body.api_key), env.ENCRYPTION_KEY);
         const secretEnc = await encryptSecret(String(body.api_secret), env.ENCRYPTION_KEY);
         const passphraseEnc = body.passphrase ? await encryptSecret(String(body.passphrase), env.ENCRYPTION_KEY) : null;
-        
-        const hint = maskSecret(await decryptSecret(keyEnc, env.ENCRYPTION_KEY));
-        
+        const isTestnet = Boolean(body.is_testnet ?? body.testnet);
+
         const created = await env.DB.prepare(
           `INSERT INTO exchanges 
-          (name, exchange, api_key, api_secret, passphrase, testnet, is_active, created_at, updated_at) 
-          VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP) 
-          RETURNING *`
+          (name, exchange, api_key, api_secret, passphrase, api_key_enc, api_secret_enc, passphrase_enc, is_testnet, is_active, created_at) 
+          VALUES (?, ?, '', '', NULL, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) 
+          RETURNING *`,
         )
           .bind(
             String(body.name),
@@ -1136,12 +1181,24 @@ export default {
             keyEnc,
             secretEnc,
             passphraseEnc,
-            body.testnet ? 1 : 0,
+            isTestnet ? 1 : 0,
             body.is_active !== false ? 1 : 0,
           )
           .first<any>();
-        
-        return json({ ...created, api_key: hint, api_secret: "***", passphrase: "***" }, 201);
+
+        // Check the new credentials right away so the user knows whether the
+        // exchange accepted them; the account is still saved either way.
+        const checked = await verifyAndStoreExchange(env, created);
+        const view = await exchangePublicView(checked.row, env);
+        return json(
+          {
+            ...view,
+            verified: checked.verified,
+            balance_quote: checked.balance_quote,
+            warning: checked.warning,
+          },
+          201,
+        );
       }
 
       if (path.match(/^\/api\/v1\/exchanges\/(\d+)$/)) {
@@ -1156,58 +1213,84 @@ export default {
             api_key?: string;
             api_secret?: string;
             passphrase?: string;
+            is_testnet?: boolean;
             testnet?: boolean;
             is_active?: boolean;
           };
-          
+
           // Get current account to preserve existing encrypted data if not provided
           const current = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
             .bind(id)
             .first<any>();
-          
+
           if (!current) return error("Exchange account not found", 404);
-          
-          // Encrypt new sensitive data if provided
-          const keyEnc = body.api_key ? await encryptSecret(String(body.api_key), env.ENCRYPTION_KEY) : current.api_key;
-          const secretEnc = body.api_secret ? await encryptSecret(String(body.api_secret), env.ENCRYPTION_KEY) : current.api_secret;
-          const passphraseEnc = body.passphrase ? await encryptSecret(String(body.passphrase), env.ENCRYPTION_KEY) : current.passphrase;
-          
+          if (body.exchange !== undefined && !["bybit", "binance", "okx", "mexc"].includes(String(body.exchange))) {
+            return error("Unsupported exchange", 400);
+          }
+
+          const credentialsChanged = Boolean(body.api_key || body.api_secret || body.passphrase);
+          const keyEnc = body.api_key
+            ? await encryptSecret(String(body.api_key), env.ENCRYPTION_KEY)
+            : current.api_key_enc;
+          const secretEnc = body.api_secret
+            ? await encryptSecret(String(body.api_secret), env.ENCRYPTION_KEY)
+            : current.api_secret_enc;
+          const passphraseEnc = body.passphrase
+            ? await encryptSecret(String(body.passphrase), env.ENCRYPTION_KEY)
+            : body.passphrase === ""
+              ? null
+              : current.passphrase_enc;
+          const isTestnet =
+            body.is_testnet !== undefined
+              ? body.is_testnet
+              : body.testnet !== undefined
+                ? body.testnet
+                : current.is_testnet === 1;
+          const nextTestnet = isTestnet ? 1 : 0;
+
+          // New credentials go to *_enc only. Legacy columns are cleared when
+          // new credentials are supplied; otherwise they are left untouched so
+          // old accounts keep working.
           const updated = await env.DB.prepare(
             `UPDATE exchanges 
             SET name = ?, exchange = ?, api_key = ?, api_secret = ?, passphrase = ?, 
-                testnet = ?, is_active = ?, updated_at = CURRENT_TIMESTAMP 
-            WHERE id = ?`
+                api_key_enc = ?, api_secret_enc = ?, passphrase_enc = ?,
+                is_testnet = ?, is_active = ? 
+            WHERE id = ?`,
           )
             .bind(
               body.name ?? current.name,
               body.exchange ?? current.exchange,
+              credentialsChanged ? "" : current.api_key ?? "",
+              credentialsChanged ? "" : current.api_secret ?? "",
+              credentialsChanged ? null : current.passphrase ?? null,
               keyEnc,
               secretEnc,
               passphraseEnc,
-              body.testnet !== undefined ? (body.testnet ? 1 : 0) : current.testnet,
+              nextTestnet,
               body.is_active !== undefined ? (body.is_active ? 1 : 0) : current.is_active,
               id,
             )
             .run();
-          
+
           if (!updated.success) return error("Failed to update exchange account");
-          
-          // Return updated account with masked sensitive data
-          const result = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
+
+          let result = await env.DB.prepare("SELECT * FROM exchanges WHERE id = ?")
             .bind(id)
             .first<any>();
-            
-          if (result.api_key) {
-            result.api_key = maskSecret(await decryptSecret(result.api_key, env.ENCRYPTION_KEY));
+
+          let verified: boolean | undefined;
+          let warning: string | undefined;
+          const shouldVerify = credentialsChanged || nextTestnet !== Number(current.is_testnet || 0);
+          if (shouldVerify && result) {
+            const checked = await verifyAndStoreExchange(env, result);
+            result = checked.row;
+            verified = checked.verified;
+            warning = checked.warning || undefined;
           }
-          if (result.api_secret) {
-            result.api_secret = maskSecret(await decryptSecret(result.api_secret, env.ENCRYPTION_KEY));
-          }
-          if (result.passphrase) {
-            result.passphrase = maskSecret(await decryptSecret(result.passphrase, env.ENCRYPTION_KEY));
-          }
-          
-          return json(result);
+
+          const view = await exchangePublicView(result, env);
+          return json(verified === undefined ? view : { ...view, verified, warning: warning ?? null });
         }
         
         if (method === "DELETE") {
@@ -1849,6 +1932,7 @@ export default {
           removed[table] = before[table] || 0;
         }
         await setSetting(env.DB, "reset_trade_id", "0");
+        await env.DB.prepare("DELETE FROM settings WHERE key = 'pnl_reset_at'").run().catch(() => undefined);
         return json({ ok: true, before, removed });
       }
 

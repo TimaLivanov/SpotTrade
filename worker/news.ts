@@ -52,6 +52,8 @@ export type NewsDirection = "bullish" | "bearish" | "neutral";
 export interface NewsEvent {
   id: string;
   title: string;
+  /** Russian translation of the headline produced by the digest model. */
+  title_ru?: string;
   source: string;
   published_at: number;
   impact: NewsImpact;
@@ -69,7 +71,7 @@ export interface NewsAnalysis {
   summary: string;
   events: NewsEvent[];
   model: string;
-  /** Bumped when the prompt schema changes (2 adds per-event `effect`). */
+  /** Bumped when the prompt schema changes (3 adds `title_ru`). */
   version?: number;
 }
 
@@ -93,7 +95,7 @@ export interface NewsDigest {
 }
 
 const STATE_KEY = "news_state_v1";
-const ANALYSIS_VERSION = 2;
+const ANALYSIS_VERSION = 4;
 const FEED_TTL_MS = 15 * 60_000;
 const ANALYSIS_TTL_MS = 60 * 60_000;
 const ANALYSIS_RETRY_MS = 5 * 60_000;
@@ -283,16 +285,20 @@ async function analyzeNews(
             "Оцени только общий тон фона для крипторынка и выдели до 5 самых значимых событий. " +
             "Верни СТРОГО JSON без текста вокруг:\n" +
             '{"sentiment":"positive|neutral|negative","risk":0.0,"summary":"1-2 предложения на русском",' +
-            '"events":[{"id":0,"impact":"high|medium|low","direction":"bullish|bearish|neutral","assets":["BTC"],"effect":"1 предложение: на что влияет новость и для кого это риск или поддержка; без прогноза цены"}]}\n' +
+            '"events":[{"id":0,"title_ru":"перевод заголовка на русском","impact":"high|medium|low","direction":"bullish|bearish|neutral","assets":["BTC"],"effect":"1 предложение: на что влияет новость и для кого это риск или поддержка; без прогноза цены"}]}\n' +
             "risk 0..1: 0 — спокойный фон, 1 — сильный негатив/крупное событие. " +
             "impact: high только для действительно крупных событий (регулятор, крупный взлом, ставка ЦБ), иначе medium/low. " +
             "assets — тикеры монет (BTC, ETH...) или [\"MARKET\"], если событие общерыночное. " +
-            "effect — коротко и только по сути заголовка: например «санкции против биржи — риск ликвидности для всего рынка», «ставка ФРС — давление на рисковые активы», «партнёрство — локальный позитив для монеты». Не выдумывай цифры и не предсказывай цену. " +
+            "КРИТИЧНО: поле title_ru должно быть ПЕРЕВОДОМ заголовка на русский язык (кириллица), а не копией английского текста. " +
+            "Даже если в заголовке есть названия компаний, агентств и тикеры (SEC, CFTC, OCC, GENIUS Act, Bitcoin, $47K), переведи все остальные слова; имена и аббревиатуры можно оставить латиницей. " +
+            "Пример: title «Bitcoin trades near $47K as US inflation fuels rate hike expectations» → title_ru «Биткоин торгуется около $47 тыс. на фоне ожиданий повышения ставки из-за инфляции в США». " +
+            "title_ru не может совпадать с исходным английским заголовком. " +
+            "effect — коротко и по-русски, только по сути заголовка: например «санкции против биржи — риск ликвидности для всего рынка», «ставка ФРС — давление на рисковые активы», «партнёрство — локальный позитив для монеты». Не выдумывай цифры и не предсказывай цену. " +
             "Если заголовки нейтральные — sentiment=neutral, risk<=0.3, events=[].",
         },
         { role: "user", content: `Заголовки за последние 24 часа:\n${lines}` },
       ],
-      { json: true, temperature: 0.1, maxTokens: 500 },
+      { json: true, temperature: 0.1, maxTokens: 900 },
     );
     const parsed = parseJsonObject<any>(content);
     if (!parsed) throw new Error("ИИ вернул ответ без JSON");
@@ -318,9 +324,11 @@ async function analyzeNews(
               .filter(Boolean)
               .slice(0, 5)
           : [];
+        const titleRu = cleanText(String(raw?.title_ru || "")).slice(0, 220);
         events.push({
           id: item.id,
           title: item.title,
+          ...(titleRu ? { title_ru: titleRu } : {}),
           source: item.source,
           published_at: item.published_at,
           impact,

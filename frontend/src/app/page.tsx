@@ -372,44 +372,54 @@ export default function DashboardPage() {
       </div>
 
       {/* Where the money is made and lost: closed trades grouped by coin. */}
-      <div className="grid gap-5 xl:grid-cols-2">
-        <CoinTopCard
-          title="Самые прибыльные монеты"
-          description="Топ монет по чистой прибыли закрытых сделок"
-          icon={<Trophy size={16} />}
-          tone="positive"
-          coins={coinStats?.top_profitable ?? null}
-          total={coinStats?.profitable_total ?? 0}
-          loading={loading && !coinStats}
-          emptyText="Прибыльных монет пока нет — закройте сделку в плюс, и она появится здесь."
-          onOpenAll={() => {
-            setTradesSymbol(null);
-            setTradesOpen(true);
-          }}
-          onPick={(symbol) => {
-            setTradesSymbol(symbol);
-            setTradesOpen(true);
-          }}
-        />
-        <CoinTopCard
-          title="Самые убыточные монеты"
-          description="Топ монет по чистому убытку закрытых сделок"
-          icon={<TrendingDown size={16} />}
-          tone="negative"
-          coins={coinStats?.top_losing ?? null}
-          total={coinStats?.losing_total ?? 0}
-          loading={loading && !coinStats}
-          emptyText="Убыточных монет нет — так держать."
-          onOpenAll={() => {
-            setTradesSymbol(null);
-            setTradesOpen(true);
-          }}
-          onPick={(symbol) => {
-            setTradesSymbol(symbol);
-            setTradesOpen(true);
-          }}
-        />
-      </div>
+      <details className="group rounded-2xl border border-line bg-panel">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-4 [&::-webkit-details-marker]:hidden">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight text-slate-100">Прибыльные и убыточные монеты</h2>
+            <p className="mt-0.5 text-xs text-muted">Топ монет по чистой прибыли и убытку закрытых сделок</p>
+          </div>
+          <span className="text-[11px] text-accent group-open:hidden">Показать</span>
+          <span className="hidden text-[11px] text-muted group-open:inline">Свернуть</span>
+        </summary>
+        <div className="grid gap-5 border-t border-line/80 p-4 xl:grid-cols-2">
+          <CoinTopCard
+            title="Самые прибыльные монеты"
+            description="Топ монет по чистой прибыли закрытых сделок"
+            icon={<Trophy size={16} />}
+            tone="positive"
+            coins={coinStats?.top_profitable ?? null}
+            total={coinStats?.profitable_total ?? 0}
+            loading={loading && !coinStats}
+            emptyText="Прибыльных монет пока нет — закройте сделку в плюс, и она появится здесь."
+            onOpenAll={() => {
+              setTradesSymbol(null);
+              setTradesOpen(true);
+            }}
+            onPick={(symbol) => {
+              setTradesSymbol(symbol);
+              setTradesOpen(true);
+            }}
+          />
+          <CoinTopCard
+            title="Самые убыточные монеты"
+            description="Топ монет по чистому убытку закрытых сделок"
+            icon={<TrendingDown size={16} />}
+            tone="negative"
+            coins={coinStats?.top_losing ?? null}
+            total={coinStats?.losing_total ?? 0}
+            loading={loading && !coinStats}
+            emptyText="Убыточных монет нет — так держать."
+            onOpenAll={() => {
+              setTradesSymbol(null);
+              setTradesOpen(true);
+            }}
+            onPick={(symbol) => {
+              setTradesSymbol(symbol);
+              setTradesOpen(true);
+            }}
+          />
+        </div>
+      </details>
 
       <div className="grid gap-5 xl:grid-cols-2">
         <Card>
@@ -433,7 +443,7 @@ export default function DashboardPage() {
             />
           ) : (
             <ul className="divide-y divide-line/70">
-              {data.open_positions.map((position) => (
+              {data.open_positions.slice(0, 3).map((position) => (
                 <li key={position.id} className="flex items-center justify-between gap-3 px-5 py-3.5">
                   <div>
                     <p className="text-sm font-medium text-slate-100">{position.symbol}</p>
@@ -466,7 +476,7 @@ export default function DashboardPage() {
             <EmptyState title="Сделок пока нет" description="Запусти бота, чтобы он начал искать сетапы." icon={<Activity size={20} />} />
           ) : (
             <ul className="divide-y divide-line/70">
-              {data.recent_trades.map((trade) => (
+              {data.recent_trades.slice(0, 3).map((trade) => (
                 <li key={trade.id} className="flex items-center justify-between gap-3 px-5 py-3.5">
                   <div className="flex items-center gap-2.5">
                     <span
@@ -499,27 +509,35 @@ export default function DashboardPage() {
         </Card>
       </div>
 
-      <Card>
-        <CardHeader
-          title="Последние сигналы"
-          description="Что нашёл движок и как отреагировал ИИ"
-          icon={<BrainCircuit size={16} />}
-          action={
+      <details className="group rounded-2xl border border-line bg-panel">
+        <summary className="flex cursor-pointer list-none items-center justify-between gap-3 px-5 py-4 [&::-webkit-details-marker]:hidden">
+          <div>
+            <h2 className="text-sm font-semibold tracking-tight text-slate-100">Последние сигналы</h2>
+            <p className="mt-0.5 text-xs text-muted">
+              Что нашёл движок и как отреагировал ИИ
+              {data?.recent_signals.length ? ` · ${data.recent_signals.length}` : ""}
+            </p>
+          </div>
+          <span className="flex items-center gap-3">
             <Link href="/ai" className="text-[11px] text-accent hover:underline">
               Разбор сигналов
             </Link>
-          }
-        />
-        {!data?.recent_signals.length ? (
-          <EmptyState
-            title="Сигналов пока нет"
-            description="Движок проверяет рынок каждую минуту по расписанию."
-            icon={<BrainCircuit size={20} />}
-          />
-        ) : (
-          <SignalsTable signals={data.recent_signals} />
-        )}
-      </Card>
+            <span className="text-[11px] text-muted group-open:hidden">Показать</span>
+            <span className="hidden text-[11px] text-muted group-open:inline">Свернуть</span>
+          </span>
+        </summary>
+        <div className="border-t border-line/80">
+          {!data?.recent_signals.length ? (
+            <EmptyState
+              title="Сигналов пока нет"
+              description="Движок проверяет рынок каждую минуту по расписанию."
+              icon={<BrainCircuit size={20} />}
+            />
+          ) : (
+            <SignalsTable signals={data.recent_signals} />
+          )}
+        </div>
+      </details>
     </div>
   );
 }
