@@ -1,7 +1,8 @@
-import { groqChat } from "./ai";
+import { groqChat, parseJsonObject } from "./ai";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
-import { DEFAULT_CONFIG, type Env, type StrategyConfig } from "./types";
+import { isAdaptiveEngine } from "./profiles";
+import { DEFAULT_CONFIG, mergeConfig, type Env, type StrategyConfig } from "./types";
 
 /**
  * Strategy memory.
@@ -163,6 +164,44 @@ export function tunableList(config: StrategyConfig): Array<{ path: string; label
     min: spec.min,
     max: spec.max,
   }));
+}
+
+/**
+ * Tunables that really affect the AdaptiveTrend engine. Offering the classic
+ * indicator/ATR parameters to the review produced suggestions like rsi.buyMin
+ * or atr.slMult that the adaptive replay never reads (the backtest gate then
+ * rejects them as no-ops, wasting the improvement window).
+ */
+const ADAPTIVE_REVIEW_PATHS = new Set([
+  "indicators.ema.fast",
+  "indicators.ema.slow",
+  "indicators.rsi.period",
+  "indicators.adaptive.lookback",
+  "indicators.adaptive.entryThreshold",
+  "indicators.adaptive.atrMult",
+  "indicators.adaptive.atrPeriod",
+  "indicators.adaptive.initialStopMult",
+  "indicators.adaptive.rsDays",
+  "indicators.adaptive.rsMin",
+  "indicators.adaptive.regimeDays",
+  "indicators.adaptive.regimeBullPct",
+  "indicators.adaptive.regimeBearPct",
+  "indicators.adaptive.bearSizeFactor",
+  "indicators.adaptive.coinMomentumDays",
+  "indicators.adaptive.momentumExit",
+  "exit.takeProfitPct",
+  "risk.riskPerTradePct",
+  "risk.maxPositionQuotePct",
+  "risk.maxOpenTrades",
+  "risk.minConfidence",
+  "risk.dailyLossLimitPct",
+  "ai.minConfidence",
+]);
+
+function reviewTunables(config: StrategyConfig) {
+  const list = tunableList(config);
+  if (!isAdaptiveEngine(config)) return list;
+  return list.filter((item) => ADAPTIVE_REVIEW_PATHS.has(item.path));
 }
 
 function getPath(obj: unknown, path: string): unknown {
@@ -618,7 +657,7 @@ const BOT_REVIEW_SYSTEM =
   "Уроки формулируй как проверяемое условие на языке данных, которые фильтр видит в сетапе (цена, EMA, RSI, MACD, полосы Боллинджера, " +
   "ATR, объём, расстояние до стопа/тейка, score). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
   "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов. " +
-  "Предложения — только из списка tunable_parameters (поле path), значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
+  "Предложения — только из списка tunable_parameters (строки [path, текущее значение, min, max]), значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
   "Не предлагай менять параметр, если данных мало. Максимум 4 предложения. " +
   "Верни СТРОГО JSON:\n" +
   "{\n" +
@@ -693,6 +732,88 @@ export const MIN_LOSING_TRADES = 3;
  */
 export const MIN_CLOSED_TRADES = 10;
 
+/**
+ * Hard character budget for the review payload. Groq's fallback model
+ * (openai/gpt-oss-20b) has an 8000 TPM limit that counts prompt + max_tokens;
+ * with the Russian system prompt and ~1400 max_tokens, a payload above ~9000
+ * chars overflows it ("Request too large ... Limit 8000").
+ */
+export const MAX_REVIEW_PAYLOAD_CHARS = 9000;
+
+/**
+ * Shrink a bot review payload to fit the model's TPM limit. Ordered by how
+ * little signal is lost: compact per-trade text first, then the lesson memory,
+ * then drop the oldest trade contexts (keeping at least 2 so a repeating
+ * pattern is still visible), and only as a last resort strip optional blocks.
+ */
+export function fitBotReviewPayload(payload: any, maxChars = MAX_REVIEW_PAYLOAD_CHARS): void {
+  const size = () => JSON.stringify(payload).length;
+  if (size() <= maxChars) return;
+
+  for (const trade of payload.losing_trades || []) {
+    if (Array.isArray(trade.price_path) && trade.price_path.length > 4) {
+      trade.price_path = trade.price_path.slice(-4);
+    }
+    if (trade.entry_signal && typeof trade.entry_signal === "object") {
+      const sig = trade.entry_signal;
+      trade.entry_signal = {
+        status: sig.status,
+        confidence: sig.confidence,
+        reason: sig.reason ? String(sig.reason).slice(0, 160) : undefined,
+      };
+    }
+    if (typeof trade.entry_reason === "string" && trade.entry_reason.length > 200) {
+      trade.entry_reason = trade.entry_reason.slice(0, 200);
+    }
+  }
+  if (size() <= maxChars) return;
+
+  if (Array.isArray(payload.existing_lessons)) {
+    payload.existing_lessons = payload.existing_lessons
+      .slice(0, 10)
+      .map((l: any) => ({ text: String(l.text || "").slice(0, 180), status: l.status }));
+  }
+  if (Array.isArray(payload.notes)) {
+    payload.notes = payload.notes.map((n: any) => String(n).slice(0, 180));
+  }
+  if (size() <= maxChars) return;
+
+  while (size() > maxChars && Array.isArray(payload.losing_trades) && payload.losing_trades.length > 2) {
+    payload.losing_trades.pop();
+  }
+  if (size() <= maxChars) return;
+
+  const optional: Array<[string, "trade" | "payload"]> = [
+    ["price_path", "trade"],
+    ["entry_signal", "trade"],
+    ["entry_reason", "trade"],
+    ["existing_lessons", "payload"],
+    ["notes", "payload"],
+    ["indicators_at_entry", "trade"],
+  ];
+  for (const [key, where] of optional) {
+    if (size() <= maxChars) return;
+    if (where === "payload") delete payload[key];
+    else for (const trade of payload.losing_trades || []) delete trade[key];
+  }
+  if (size() <= maxChars) return;
+
+  // Last resort: two trades with core facts only.
+  payload.losing_trades = (payload.losing_trades || []).slice(0, 2).map((t: any) => ({
+    trade_id: t.trade_id,
+    symbol: t.symbol,
+    entry_time: t.entry_time,
+    exit_time: t.exit_time,
+    entry_price: t.entry_price,
+    exit_price: t.exit_price,
+    stop_loss: t.stop_loss,
+    take_profit: t.take_profit,
+    net_pnl_pct: t.net_pnl_pct,
+    exit_reason: t.exit_reason,
+    excursions: t.excursions,
+  }));
+}
+
 export async function analyzeBot(
   env: Env,
   bot: { id: number; name: string; strategy_id: number | null; config: string | null },
@@ -765,11 +886,11 @@ export async function analyzeBot(
       .bind(bot.strategy_id)
       .first<{ name: string; params: string }>();
     if (row) {
-      config = parseJson<StrategyConfig>(row.params, DEFAULT_CONFIG);
+      config = mergeConfig(row.params);
       strategyName = row.name;
     }
   } else {
-    config = parseJson<StrategyConfig>(bot.config, DEFAULT_CONFIG);
+    config = mergeConfig(bot.config);
   }
 
   const existingLessons = await listLessons(env, sourceOwner);
@@ -777,41 +898,47 @@ export async function analyzeBot(
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     stats,
     losing_trades: trades,
-    tunable_parameters: tunableList(config),
-    existing_lessons: existingLessons.filter((l) => l.status !== "disabled").map((l) => ({ text: l.text, status: l.status })),
+    tunable_parameters: reviewTunables(config).map((t) => [t.path, t.value, t.min, t.max]),
+    existing_lessons: existingLessons
+      .filter((l) => l.status !== "disabled")
+      .slice(0, 12)
+      .map((l) => ({ text: l.text, status: l.status })),
     notes: [
-      "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
+      "tunable_parameters — массивы [path, текущее значение, min, max].",
+      isAdaptiveEngine(config)
+        ? "Стратегия AdaptiveTrend: перечислены только параметры, реально влияющие на её движок. Старые уроки про RSI buyMin/MACD/Боллинджер/ATR классического движка к ней не применяются."
+        : "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
       "Движок проверяет стоп-лосс раз в минуту, поэтому выход на 0–1 % хуже стопа — нормальное проскальзывание, а не ошибка.",
       "post_exit_* в excursions — движение цены за 24 ч после выхода: если post_exit_returned_to_entry=false, расширение стопа увеличило бы убыток.",
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
-  // Groq's fallback model (gpt-oss-20b) has a TPM limit of 8000 tokens and
-  // counts prompt + max_tokens together. Keep the request comfortably below
-  // it: trim bars from the trade contexts, then drop the oldest contexts
-  // (keeping at least 3 so a repeating pattern can still be seen).
-  const payloadChars = (p: any) => JSON.stringify(p).length;
-  const MAX_PAYLOAD_CHARS = 9000; // ≈ 3000 tokens incl. Russian JSON
-  if (payloadChars(payload) > MAX_PAYLOAD_CHARS) {
-    for (const trade of payload.losing_trades) {
-      if (Array.isArray(trade.price_path) && trade.price_path.length > 4) {
-        trade.price_path = trade.price_path.slice(-4);
-      }
-    }
-    while (payloadChars(payload) > MAX_PAYLOAD_CHARS && payload.losing_trades.length > 2) {
-      payload.losing_trades.pop();
-    }
-  }
+  fitBotReviewPayload(payload);
 
-  const content = await groqChat(
-    env,
-    [
-      { role: "system", content: BOT_REVIEW_SYSTEM },
-      { role: "user", content: JSON.stringify(payload) },
-    ],
-    { json: true, temperature: 0.2, maxTokens: 1400 },
-  );
-  const parsed = parseJson<any>(content, {});
+  const messages = [
+    { role: "system" as const, content: BOT_REVIEW_SYSTEM },
+    { role: "user" as const, content: JSON.stringify(payload) },
+  ];
+  let content: string;
+  try {
+    content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+  } catch (first) {
+    const msg = first instanceof Error ? first.message : String(first);
+    if (!/request too large|tokens per minute|\bTPM\b|limit \d+/i.test(msg)) throw first;
+    // The model rejected the request for exceeding its TPM limit: shrink the
+    // payload once and retry instead of losing the improvement window.
+    fitBotReviewPayload(payload, 5500);
+    messages[1].content = JSON.stringify(payload);
+    content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+  }
+  let parsed = parseJsonObject<any>(content);
+  if (!parsed) {
+    // Reasoning models sometimes wrap the JSON or answer in prose: one
+    // plain-text retry lets parseJsonObject pull the object out.
+    content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 1400 });
+    parsed = parseJsonObject<any>(content);
+  }
+  if (!parsed) throw new Error("ИИ вернул ответ без JSON");
   const verdict = ["keep", "tune", "rework"].includes(parsed.verdict) ? parsed.verdict : "tune";
   const summary = String(parsed.summary || "").slice(0, 2000);
   const patterns = (Array.isArray(parsed.patterns) ? parsed.patterns : [])

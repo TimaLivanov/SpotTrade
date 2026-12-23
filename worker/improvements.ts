@@ -1,5 +1,7 @@
 import { logEvent } from "./db";
 import { subrequestBudgetLeft } from "./exchanges";
+import { fetchCandleHistory } from "./exchanges";
+import { backtestPortfolio } from "./backtest";
 import {
   analyzeBot,
   applyChanges,
@@ -10,7 +12,7 @@ import {
   type SuggestionChange,
 } from "./lessons";
 import { applyStyle, normalizeCoinStyle } from "./profiles";
-import { mergeConfig, type Env, type StrategyConfig } from "./types";
+import { mergeConfig, type Candle, type Env, type StrategyConfig } from "./types";
 
 /**
  * Automatic strategy improvement.
@@ -54,6 +56,8 @@ export interface ImprovementView {
 export interface SwitchView {
   id: number;
   bot_id: number;
+  from_bot_id: number | null;
+  to_bot_id: number | null;
   bot_name: string | null;
   current_strategy_id: number | null;
   from_strategy_id: number | null;
@@ -132,6 +136,8 @@ function rowToSwitch(row: any): SwitchView {
   return {
     id: Number(row.id),
     bot_id: Number(row.bot_id),
+    from_bot_id: row.from_bot_id == null ? null : Number(row.from_bot_id),
+    to_bot_id: row.to_bot_id == null ? null : Number(row.to_bot_id),
     bot_name: row.bot_name ?? null,
     current_strategy_id: current,
     from_strategy_id: row.from_strategy_id == null ? null : Number(row.from_strategy_id),
@@ -310,6 +316,7 @@ interface BotCandidate {
   name: string;
   strategy_id: number;
   config: string | null;
+  symbols: string | null;
 }
 
 export interface AutoImproveSummary {
@@ -320,6 +327,182 @@ export interface AutoImproveSummary {
   failed: number;
   skipped: number;
   skipped_budget: number;
+  gate_rejected: number;
+}
+
+// ---------------------------------------------------------------------------
+// Backtest gate: an automatic change is applied only when a replay on real
+// history shows it is better than the current config.
+//
+// Kept small on purpose: a worker invocation has CPU/budget for roughly one
+// 4-coin replay, so the gate replays up to 3 coins for 60 days twice (baseline
+// and candidate) using the shared candle_cache and never blocks the cycle when
+// history is unavailable.
+// ---------------------------------------------------------------------------
+
+export const GATE_DAYS = 60;
+export const GATE_SYMBOLS = 3;
+const GATE_CACHE_BARS = 2280; // 90 days + warm-up, shared with /backtest/run keys
+const GATE_CACHE_TTL_MS = 6 * 60 * 60_000;
+const GATE_WARMUP = 120;
+
+interface GateReportStats {
+  symbols: number;
+  trades: number;
+  net_pnl: number;
+  max_drawdown_pct: number;
+  win_rate: number;
+}
+
+export interface BacktestGateResult {
+  evaluated: boolean;
+  passed: boolean;
+  reason: string;
+  symbols: string[];
+  baseline?: GateReportStats;
+  candidate?: GateReportStats;
+}
+
+function gateStats(report: { stats: any }): GateReportStats {
+  return {
+    symbols: Number(report.stats.symbols || 0),
+    trades: Number(report.stats.trades || 0),
+    net_pnl: Number(report.stats.net_pnl || 0),
+    max_drawdown_pct: Number(report.stats.max_drawdown_pct || 0),
+    win_rate: Number(report.stats.win_rate || 0),
+  };
+}
+
+function gateStatsText(s: GateReportStats): string {
+  return `net ${s.net_pnl.toFixed(2)} USDT, сделок ${s.trades}, просадка ${s.max_drawdown_pct.toFixed(1)}%`;
+}
+
+async function readGateHistory(env: Env, symbol: string): Promise<Candle[] | null> {
+  const key = `bt:${symbol}|1h|${GATE_CACHE_BARS}`;
+  try {
+    const row = await env.DB.prepare("SELECT candles, fetched_at FROM candle_cache WHERE key = ?")
+      .bind(key)
+      .first<{ candles: string; fetched_at: number }>();
+    if (!row || Date.now() - Number(row.fetched_at || 0) >= GATE_CACHE_TTL_MS) return null;
+    const parsed = JSON.parse(row.candles);
+    return Array.isArray(parsed) && parsed.length >= 300 ? (parsed as Candle[]) : null;
+  } catch {
+    return null;
+  }
+}
+
+async function loadGateHistory(env: Env, symbol: string, allowFetch: boolean): Promise<Candle[] | null> {
+  const cached = await readGateHistory(env, symbol);
+  if (cached) return cached;
+  if (!allowFetch || subrequestBudgetLeft() < 6) return null;
+  for (const venue of ["bybit", "okx"]) {
+    if (subrequestBudgetLeft() < 4) return null;
+    try {
+      const candles = await fetchCandleHistory(venue, symbol, "1h", GATE_CACHE_BARS, venue === "bybit" ? 3 : 8);
+      if (candles.length >= 300) {
+        const key = `bt:${symbol}|1h|${GATE_CACHE_BARS}`;
+        await env.DB.prepare(
+          "INSERT INTO candle_cache (key, source, candles, fetched_at) VALUES (?, ?, ?, ?) " +
+            "ON CONFLICT(key) DO UPDATE SET source = excluded.source, candles = excluded.candles, fetched_at = excluded.fetched_at",
+        )
+          .bind(key, `backtest:${venue}`, JSON.stringify(candles), Date.now())
+          .run()
+          .catch(() => undefined);
+        return candles as Candle[];
+      }
+    } catch {
+      // try the next venue, budget permitting
+    }
+  }
+  return null;
+}
+
+function gateCandidates(botSymbols: string | null, recentSymbols: string[]): string[] {
+  const own = parseJson<string[]>(botSymbols, []);
+  const ordered: string[] = [];
+  for (const symbol of [...recentSymbols, ...(Array.isArray(own) ? own : [])]) {
+    const s = String(symbol || "").trim();
+    if (s && !ordered.includes(s)) ordered.push(s);
+  }
+  return ordered;
+}
+
+export async function runBacktestGate(
+  env: Env,
+  args: {
+    botSymbols: string | null;
+    recentSymbols: string[];
+    sourceParams: StrategyConfig;
+    candidateParams: StrategyConfig;
+  },
+): Promise<BacktestGateResult> {
+  const candidates = gateCandidates(args.botSymbols, args.recentSymbols);
+  const maxBars = GATE_DAYS * 24 + GATE_WARMUP;
+  const picked: Array<{ symbol: string; candles: Candle[] }> = [];
+  const tried = new Set<string>();
+  // Prefer symbols that already have fresh cached history: no network cost.
+  for (const symbol of candidates) {
+    if (picked.length >= GATE_SYMBOLS) break;
+    tried.add(symbol);
+    const candles = await readGateHistory(env, symbol);
+    if (candles) picked.push({ symbol, candles: candles.slice(-maxBars) });
+  }
+  const pickedSymbols = new Set(picked.map((p) => p.symbol));
+  // Fill the remaining slots from the venue only when budget allows.
+  if (picked.length < GATE_SYMBOLS) {
+    for (const symbol of candidates) {
+      if (picked.length >= GATE_SYMBOLS) break;
+      if (pickedSymbols.has(symbol)) continue;
+      const candles = await loadGateHistory(env, symbol, true);
+      if (candles) {
+        picked.push({ symbol, candles: candles.slice(-maxBars) });
+        pickedSymbols.add(symbol);
+      }
+    }
+  }
+  if (picked.length < 2) {
+    return {
+      evaluated: false,
+      passed: false,
+      reason: `недостаточно истории для бэктеста (монет ${picked.length} из ${GATE_SYMBOLS})`,
+      symbols: picked.map((p) => p.symbol),
+    };
+  }
+  const btcRaw = await loadGateHistory(env, "BTC/USDT", true);
+  if (!btcRaw) {
+    return {
+      evaluated: false,
+      passed: false,
+      reason: "нет истории BTC/USDT для бэктеста",
+      symbols: picked.map((p) => p.symbol),
+    };
+  }
+  const btcCandles = btcRaw.slice(-maxBars);
+  const options = { startBalance: 1000, use4h: true, btcCandles, env };
+  let baseline: GateReportStats;
+  let candidate: GateReportStats;
+  try {
+    const baseReport = await backtestPortfolio(picked, args.sourceParams, options);
+    baseline = gateStats(baseReport);
+    const candidateReport = await backtestPortfolio(picked, args.candidateParams, options);
+    candidate = gateStats(candidateReport);
+  } catch (cause) {
+    return {
+      evaluated: false,
+      passed: false,
+      reason: `ошибка бэктеста: ${cause instanceof Error ? cause.message : String(cause)}`.slice(0, 300),
+      symbols: picked.map((p) => p.symbol),
+    };
+  }
+  const symbolsText = picked.map((p) => p.symbol.replace("/USDT", "")).join(", ");
+  const improvement = candidate.net_pnl - baseline.net_pnl;
+  const drawdownOk = candidate.max_drawdown_pct <= baseline.max_drawdown_pct + 2;
+  const passed = candidate.trades > 0 && improvement > 0.01 && drawdownOk;
+  const reason =
+    `${GATE_DAYS} дн., ${picked.length} монеты (${symbolsText}): ` +
+    `база ${gateStatsText(baseline)} → улучшенная ${gateStatsText(candidate)}` +
+    (passed ? "" : candidate.trades === 0 ? " · нет сделок в улучшенной версии" : !drawdownOk ? " · просадка выросла" : " · прироста прибыли нет");
+  return { evaluated: true, passed, reason, symbols: picked.map((p) => p.symbol), baseline, candidate };
 }
 
 /**
@@ -338,6 +521,7 @@ export async function runAutoImprovements(
     failed: 0,
     skipped: 0,
     skipped_budget: 0,
+    gate_rejected: 0,
   };
 
   // Judge earlier automatic switches first: it needs no network and should
@@ -346,12 +530,12 @@ export async function runAutoImprovements(
 
   const bots = options.botId
     ? await env.DB.prepare(
-        "SELECT id, name, strategy_id, config FROM bots WHERE id = ? AND strategy_id IS NOT NULL ORDER BY id",
+        "SELECT id, name, strategy_id, config, symbols FROM bots WHERE id = ? AND strategy_id IS NOT NULL ORDER BY id",
       )
         .bind(options.botId)
         .all<BotCandidate>()
     : await env.DB.prepare(
-        "SELECT id, name, strategy_id, config FROM bots WHERE status = 'running' AND strategy_id IS NOT NULL ORDER BY id",
+        "SELECT id, name, strategy_id, config, symbols FROM bots WHERE status = 'running' AND strategy_id IS NOT NULL ORDER BY id",
       ).all<BotCandidate>();
 
   const now = Date.now();
@@ -464,6 +648,53 @@ export async function runAutoImprovements(
       const sourceParams = mergeConfig(source.params);
       const cloneParams = applyChanges(sourceParams, changes);
 
+      // Backtest gate: never apply a blind parameter change. The replay runs
+      // on the bot's own symbols with the shared history cache; if history is
+      // unavailable the proposal stays waiting for a manual decision instead
+      // of being auto-applied.
+      const gate = await runBacktestGate(env, {
+        botSymbols: bot.symbols,
+        recentSymbols: (result.trades_used || []).map((t) => t.symbol),
+        sourceParams,
+        candidateParams: cloneParams,
+      });
+      if (gate.evaluated && !gate.passed) {
+        const gateNote = `Бэктест-гейт отклонил изменения: ${gate.reason}`.slice(0, 1000);
+        await env.DB.prepare(
+          `UPDATE strategy_improvements
+              SET status = 'rejected', analysis_id = ?, summary = ?, changes = ?, note = ?
+            WHERE id = ? AND status = 'running'`,
+        )
+          .bind(
+            analysisId,
+            result.analysis?.summary ?? null,
+            JSON.stringify(changes),
+            gateNote,
+            improvementId,
+          )
+          .run();
+        if (result.suggestion) {
+          await setSuggestionStatus(env, result.suggestion.id, "rejected");
+        }
+        if (analysisId) {
+          await env.DB.prepare(
+            `UPDATE strategy_lessons
+                SET status = 'disabled', updated_at = CURRENT_TIMESTAMP
+              WHERE bot_id = ? AND strategy_id IS NULL AND analysis_id = ? AND status = 'proposed'`,
+          )
+            .bind(bot.id, analysisId)
+            .run();
+        }
+        summary.gate_rejected += 1;
+        await logEvent(
+          env,
+          "info",
+          `Автоулучшение бота «${bot.name}» отклонено бэктестом: ${gate.reason}`.slice(0, 500),
+          bot.id,
+        );
+        continue;
+      }
+
       const countRow = await env.DB.prepare(
         "SELECT COUNT(*) AS n FROM strategy_improvements WHERE source_strategy_id = ? AND clone_strategy_id IS NOT NULL",
       )
@@ -501,6 +732,7 @@ export async function runAutoImprovements(
 
       const improvementNote = [
         `Закрыто с прошлого разбора: ${closedSince}, убыточных: ${lossesSince}`,
+        gate.evaluated ? `Бэктест-гейт: ${gate.reason}` : `Бэктест-гейт не выполнен: ${gate.reason}`,
         rejectedNote,
       ]
         .filter(Boolean)
@@ -555,24 +787,33 @@ export async function runAutoImprovements(
       await logEvent(
         env,
         "info",
-        `Автоулучшение бота «${bot.name}»: создана копия «${cloneName}» (${changeSummary})`,
+        `Автоулучшение бота «${bot.name}»: создана копия «${cloneName}» (${changeSummary})` +
+          (gate.evaluated ? `; бэктест лучше: ${gate.reason}` : `; бэктест не выполнен, ждёт решения`),
         bot.id,
       );
 
-      // Apply automatically: open positions already have their exit_config
-      // snapshot, so the switch is safe while they are live.
-      try {
-        const applied = await applyImprovementSwitch(env, improvementId);
-        summary.created.push(applied.improvement);
-        summary.applied.push(applied);
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        await logEvent(
-          env,
-          "warning",
-          `Автоулучшение бота «${bot.name}»: копия создана, но автопереключение не удалось: ${message}`.slice(0, 500),
-          bot.id,
-        );
+      // Apply automatically only when the backtest gate proved the change is
+      // better. Open positions keep their exit_config snapshot; the old bot
+      // is stopped with the old strategy and the improved bot starts.
+      if (gate.evaluated && gate.passed) {
+        try {
+          const applied = await applyImprovementSwitch(env, improvementId);
+          summary.created.push(applied.improvement);
+          summary.applied.push(applied);
+        } catch (cause) {
+          const message = cause instanceof Error ? cause.message : String(cause);
+          await logEvent(
+            env,
+            "warning",
+            `Автоулучшение бота «${bot.name}»: копия создана, но автопереключение не удалось: ${message}`.slice(0, 500),
+            bot.id,
+          );
+          const view = await getImprovement(env, improvementId);
+          if (view) summary.created.push(view);
+        }
+      } else {
+        // Gate could not evaluate the change: keep the proposal for a manual
+        // decision and notify the user.
         const view = await getImprovement(env, improvementId);
         if (view) summary.created.push(view);
       }
@@ -650,10 +891,10 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
 }> {
   const evaluated: Array<{ switch_id: number; verdict: "kept" | "rolled_back"; reason: string }> = [];
   const { results } = await env.DB.prepare(
-    `SELECT w.id, w.bot_id, w.from_strategy_id, w.to_strategy_id, w.improvement_id, w.created_at,
-            b.name AS bot_name, b.strategy_id AS current_strategy_id
+    `SELECT w.id, w.bot_id, w.from_bot_id, w.to_bot_id, w.from_strategy_id, w.to_strategy_id, w.improvement_id, w.created_at,
+            tb.name AS bot_name, tb.strategy_id AS current_strategy_id
        FROM bot_strategy_switches w
-       JOIN bots b ON b.id = w.bot_id
+       LEFT JOIN bots tb ON tb.id = COALESCE(w.to_bot_id, w.bot_id)
       WHERE w.source = 'auto_improvement'
         AND w.reverted_at IS NULL
         AND w.evaluated_at IS NULL
@@ -663,17 +904,18 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
 
   for (const row of results || []) {
     const switchId = Number(row.id);
-    const botId = Number(row.bot_id);
-    if (Number(row.current_strategy_id) !== Number(row.to_strategy_id)) {
+    const activeBotId = Number(row.to_bot_id ?? row.bot_id);
+    const sourceBotId = Number(row.from_bot_id ?? row.bot_id);
+    if (row.current_strategy_id == null || Number(row.current_strategy_id) !== Number(row.to_strategy_id)) {
       // The bot already moved elsewhere — nothing to judge.
       await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(switchId)
         .run();
       continue;
     }
-    const after = await closedTradeStats(env, botId, { after: String(row.created_at) }, 100);
+    const after = await closedTradeStats(env, activeBotId, { after: String(row.created_at) }, 100);
     if (after.count < AUTO_EVAL_MIN_TRADES) continue;
-    const before = await closedTradeStats(env, botId, { before: String(row.created_at) }, 100);
+    const before = await closedTradeStats(env, sourceBotId, { before: String(row.created_at) }, 100);
     const improved = after.total > 0 && after.avg > before.avg;
     const reason =
       `новая: ${after.count} сделок, net ${after.total.toFixed(2)} USDT (средняя ${after.avg.toFixed(2)}), ` +
@@ -687,8 +929,8 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
       await logEvent(
         env,
         "info",
-        `Автоулучшение бота «${row.bot_name || botId}» подтверждено: ${reason}. Прежняя стратегия #${row.from_strategy_id} скрыта в архив`,
-        botId,
+        `Автоулучшение бота «${row.bot_name || activeBotId}» подтверждено: ${reason}. Прежняя стратегия #${row.from_strategy_id} скрыта в архив`,
+        activeBotId,
       );
       evaluated.push({ switch_id: switchId, verdict: "kept", reason });
     } else {
@@ -701,8 +943,8 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
         await logEvent(
           env,
           "warning",
-          `Автоулучшение бота «${row.bot_name || botId}» не лучше прежней: ${reason}. Авто-откат на стратегию #${row.from_strategy_id}, копия #${row.to_strategy_id} скрыта в архив`,
-          botId,
+          `Автоулучшение бота «${row.bot_name || activeBotId}» не лучше прежней: ${reason}. Авто-откат на стратегию #${row.from_strategy_id}, копия #${row.to_strategy_id} скрыта в архив`,
+          activeBotId,
         );
         evaluated.push({ switch_id: switchId, verdict: "rolled_back", reason });
       } catch (cause) {
@@ -711,7 +953,7 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
           env,
           "warning",
           `Авто-откат улучшения #${switchId} не удался: ${message}`.slice(0, 500),
-          botId,
+          activeBotId,
         );
       }
     }
@@ -719,6 +961,44 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
   return { evaluated };
 }
 
+async function improvementLineageNumber(env: Env, botId: number): Promise<number> {
+  const { results } = await env.DB.prepare(
+    "SELECT bot_id, from_bot_id, to_bot_id FROM bot_strategy_switches WHERE source = 'auto_improvement' AND rollback_of IS NULL",
+  ).all<any>();
+  const rows = results || [];
+  const lineage = new Set<number>([botId]);
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const row of rows) {
+      const from = Number(row.from_bot_id ?? row.bot_id);
+      const to = Number(row.to_bot_id ?? row.bot_id);
+      if (lineage.has(from) || lineage.has(to)) {
+        if (!lineage.has(from)) {
+          lineage.add(from);
+          changed = true;
+        }
+        if (!lineage.has(to)) {
+          lineage.add(to);
+          changed = true;
+        }
+      }
+    }
+  }
+  const relevant = rows.filter((row) => {
+    const from = Number(row.from_bot_id ?? row.bot_id);
+    const to = Number(row.to_bot_id ?? row.bot_id);
+    return lineage.has(from) || lineage.has(to);
+  });
+  return relevant.length + 1;
+}
+
+/**
+ * Apply an automatic improvement: the old bot is stopped with the untouched
+ * original strategy, and a new bot with the same settings/symbols/account is
+ * started on the improved clone. Open positions of the stopped bot stay on
+ * it (with exit_config frozen) and are protected by the engine's orphan path.
+ */
 export async function applyImprovementSwitch(
   env: Env,
   improvementId: number,
@@ -728,9 +1008,9 @@ export async function applyImprovementSwitch(
   if (improvement.status !== "proposed") {
     throw new ImprovementError("Предложение уже обработано", 409);
   }
-  const bot = await env.DB.prepare("SELECT id, name, strategy_id FROM bots WHERE id = ?")
+  const bot = await env.DB.prepare("SELECT * FROM bots WHERE id = ?")
     .bind(improvement.bot_id)
-    .first<{ id: number; name: string; strategy_id: number | null }>();
+    .first<any>();
   if (!bot) throw new ImprovementError("Бот не найден", 404);
   if (Number(bot.strategy_id) !== improvement.source_strategy_id) {
     throw new ImprovementError("Бот уже использует другую стратегию — предложение устарело", 409);
@@ -747,59 +1027,112 @@ export async function applyImprovementSwitch(
   }
 
   // Freeze the old strategy into open positions without a snapshot yet.
-  await snapshotOpenPositions(env, bot.id, improvement.source_strategy_id);
+  await snapshotOpenPositions(env, Number(bot.id), improvement.source_strategy_id);
 
-  const updatedBot = await env.DB.prepare(
-    `UPDATE bots SET strategy_id = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ? AND strategy_id = ?`,
-  )
-    .bind(clone.id, bot.id, improvement.source_strategy_id)
-    .run();
-  if (Number(updatedBot.meta?.changes ?? 0) === 0) {
-    throw new ImprovementError("Стратегия бота изменилась во время переключения — обновите страницу", 409);
-  }
+  const improvementNo = await improvementLineageNumber(env, Number(bot.id));
+  const nextName = `${stripImprovementSuffix(String(bot.name))} · улучш. ИИ #${improvementNo}`;
+  const oldStatus = String(bot.status || "stopped");
+  const targetStatus = oldStatus === "running" ? "running" : "stopped";
 
-  // The bot's name carries the improvement counter: «<имя> · улучш. ИИ #N».
-  // The counter is the number of applied improvements for this bot; a previous
-  // suffix (if any) is replaced so it never stacks.
-  const applied = await env.DB.prepare(
-    "SELECT COUNT(*) AS n FROM bot_strategy_switches WHERE bot_id = ? AND source = 'auto_improvement' AND rollback_of IS NULL",
-  )
-    .bind(bot.id)
-    .first<{ n: number }>();
-  const improvementNo = Math.max(1, Number(applied?.n || 0));
-  const nextName = `${stripImprovementSuffix(bot.name)} · улучш. ИИ #${improvementNo}`;
-  await env.DB.prepare("UPDATE bots SET name = ? WHERE id = ?").bind(nextName, bot.id).run();
-
-  const switchRow = await env.DB.prepare(
-    `INSERT INTO bot_strategy_switches
-       (bot_id, from_strategy_id, to_strategy_id, improvement_id, source, note)
-     VALUES (?, ?, ?, ?, 'auto_improvement', ?) RETURNING id`,
-  )
-    .bind(
-      bot.id,
-      improvement.source_strategy_id,
-      clone.id,
-      improvement.id,
-      `Переключение на автоулучшение #${improvement.id}`,
-    )
-    .first<{ id: number }>();
-  const switchId = Number(switchRow?.id || 0);
-  if (!switchId) throw new ImprovementError("Не удалось записать переключение", 500);
-
-  await env.DB.prepare(
-    `UPDATE strategy_improvements
-        SET status = 'switched', resolved_at = CURRENT_TIMESTAMP
-      WHERE id = ?`,
+  // Claim the proposal atomically so a double click / concurrent call cannot
+  // create two improved bots.
+  const claimed = await env.DB.prepare(
+    "UPDATE strategy_improvements SET status = 'switched', resolved_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'proposed'",
   )
     .bind(improvement.id)
     .run();
+  if (Number(claimed.meta?.changes ?? 0) === 0) {
+    throw new ImprovementError("Предложение уже обработано", 409);
+  }
+
+  let newBotId = 0;
+  let switchId = 0;
+  let oldStopped = false;
+  try {
+    const inserted = await env.DB.prepare(
+      `INSERT INTO bots
+         (name, mode, status, exchange_account_id, symbols, leader_id, strategy_id, config, chat_id,
+          auto_select, auto_select_count, auto_select_at, auto_select_result, auto_select_disjoint)
+       VALUES (?, ?, 'stopped', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    )
+      .bind(
+        nextName,
+        String(bot.mode || "ai"),
+        bot.exchange_account_id ?? null,
+        bot.symbols ?? null,
+        bot.leader_id ?? null,
+        clone.id,
+        bot.config ?? null,
+        bot.chat_id ?? null,
+        Number(bot.auto_select || 0),
+        Number(bot.auto_select_count ?? 20),
+        bot.auto_select_at ?? null,
+        bot.auto_select_result ?? null,
+        Number(bot.auto_select_disjoint || 0),
+      )
+      .first<{ id: number }>();
+    newBotId = Number(inserted?.id || 0);
+    if (!newBotId) throw new Error("Не удалось создать улучшенного бота");
+
+    const stopped = await env.DB.prepare(
+      "UPDATE bots SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+    )
+      .bind(bot.id, improvement.source_strategy_id)
+      .run();
+    if (Number(stopped.meta?.changes ?? 0) === 0) {
+      throw new ImprovementError("Стратегия бота изменилась во время переключения — обновите страницу", 409);
+    }
+    oldStopped = true;
+
+    if (targetStatus === "running") {
+      await env.DB.prepare("UPDATE bots SET status = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ?")
+        .bind(newBotId)
+        .run();
+    }
+
+    const switchRow = await env.DB.prepare(
+      `INSERT INTO bot_strategy_switches
+         (bot_id, from_bot_id, to_bot_id, from_strategy_id, to_strategy_id, improvement_id, source, note)
+       VALUES (?, ?, ?, ?, ?, ?, 'auto_improvement', ?) RETURNING id`,
+    )
+      .bind(
+        newBotId,
+        bot.id,
+        newBotId,
+        improvement.source_strategy_id,
+        clone.id,
+        improvement.id,
+        `Бот #${bot.id} остановлен со стратегией #${improvement.source_strategy_id}; запущен бот #${newBotId} с улучшенной стратегией #${clone.id}`,
+      )
+      .first<{ id: number }>();
+    switchId = Number(switchRow?.id || 0);
+    if (!switchId) throw new Error("Не удалось записать переключение");
+  } catch (cause) {
+    if (oldStopped && oldStatus === "running") {
+      await env.DB.prepare(
+        "UPDATE bots SET status = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+      )
+        .bind(bot.id, improvement.source_strategy_id)
+        .run()
+        .catch(() => undefined);
+    }
+    if (newBotId && !switchId) {
+      await env.DB.prepare("DELETE FROM bots WHERE id = ?").bind(newBotId).run().catch(() => undefined);
+    }
+    await env.DB.prepare(
+      "UPDATE strategy_improvements SET status = 'proposed', resolved_at = NULL WHERE id = ? AND status = 'switched'",
+    )
+      .bind(improvement.id)
+      .run()
+      .catch(() => undefined);
+    throw cause;
+  }
 
   await logEvent(
     env,
     "info",
-    `Бот «${bot.name}» переключён на улучшенную стратегию «${clone.name}» (вместо #${improvement.source_strategy_id})`,
-    bot.id,
+    `Бот «${bot.name}» #${bot.id} остановлен (стратегия #${improvement.source_strategy_id}); запущен улучшенный бот «${nextName}» #${newBotId} со стратегией «${clone.name}»`,
+    newBotId,
   );
 
   const [freshImprovement, freshSwitch] = await Promise.all([
@@ -834,6 +1167,73 @@ export async function rejectImprovement(env: Env, improvementId: number): Promis
   return fresh;
 }
 
+async function applyLegacySameBotRollback(
+  env: Env,
+  original: SwitchView,
+  bot: { id: number; name: string; strategy_id: number | null },
+  previous: { id: number; name: string; is_active: number },
+): Promise<{ switch: SwitchView }> {
+  await snapshotOpenPositions(env, bot.id, original.to_strategy_id);
+  const updatedBot = await env.DB.prepare(
+    `UPDATE bots SET strategy_id = ?, updated_at = CURRENT_TIMESTAMP
+      WHERE id = ? AND strategy_id = ?`,
+  )
+    .bind(previous.id, bot.id, original.to_strategy_id)
+    .run();
+  if (Number(updatedBot.meta?.changes ?? 0) === 0) {
+    throw new ImprovementError("Стратегия бота изменилась во время возврата — обновите страницу", 409);
+  }
+  const restoredName = stripImprovementSuffix(bot.name);
+  if (restoredName !== bot.name) {
+    await env.DB.prepare("UPDATE bots SET name = ? WHERE id = ?").bind(restoredName, bot.id).run();
+  }
+  const rollbackRow = await env.DB.prepare(
+    `INSERT INTO bot_strategy_switches
+       (bot_id, from_bot_id, to_bot_id, from_strategy_id, to_strategy_id, improvement_id, source, rollback_of, note)
+     VALUES (?, ?, ?, ?, ?, ?, 'rollback', ?, 'Возврат прежней стратегии') RETURNING id`,
+  )
+    .bind(
+      bot.id,
+      bot.id,
+      bot.id,
+      original.to_strategy_id,
+      previous.id,
+      original.improvement_id,
+      original.id,
+    )
+    .first<{ id: number }>();
+  const newId = Number(rollbackRow?.id || 0);
+  if (!newId) throw new ImprovementError("Не удалось записать возврат стратегии", 500);
+  await env.DB.prepare(
+    `UPDATE bot_strategy_switches SET reverted_at = CURRENT_TIMESTAMP WHERE id = ? AND reverted_at IS NULL`,
+  )
+    .bind(original.id)
+    .run();
+  if (original.improvement_id) {
+    await env.DB.prepare(
+      `UPDATE strategy_improvements
+          SET status = 'reverted', resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)
+        WHERE id = ? AND status = 'switched'`,
+    )
+      .bind(original.improvement_id)
+      .run();
+  }
+  await logEvent(
+    env,
+    "info",
+    `Бот «${bot.name}» возвращён на прежнюю стратегию «${previous.name}» (отмена переключения #${original.id})`,
+    bot.id,
+  );
+  const fresh = await getSwitch(env, newId);
+  if (!fresh) throw new ImprovementError("Не удалось прочитать результат возврата", 500);
+  return { switch: fresh };
+}
+
+/**
+ * Roll back an improvement: the improved bot is stopped and the original bot
+ * is resumed on its original strategy. Open positions of the improved bot
+ * keep their frozen exit_config and stay protected as orphans.
+ */
 export async function rollbackSwitch(
   env: Env,
   switchId: number,
@@ -849,13 +1249,6 @@ export async function rollbackSwitch(
   if (original.from_strategy_id == null) {
     throw new ImprovementError("У переключения нет прежней стратегии", 409);
   }
-  const bot = await env.DB.prepare("SELECT id, name, strategy_id FROM bots WHERE id = ?")
-    .bind(original.bot_id)
-    .first<{ id: number; name: string; strategy_id: number | null }>();
-  if (!bot) throw new ImprovementError("Бот не найден", 404);
-  if (Number(bot.strategy_id) !== original.to_strategy_id) {
-    throw new ImprovementError("Бот уже использует другую стратегию — возврат недоступен", 409);
-  }
   const previous = await env.DB.prepare("SELECT id, name, is_active FROM strategies WHERE id = ?")
     .bind(original.from_strategy_id)
     .first<{ id: number; name: string; is_active: number }>();
@@ -864,46 +1257,110 @@ export async function rollbackSwitch(
     throw new ImprovementError("Прежняя стратегия в черновике — активируйте её перед возвратом", 409);
   }
 
-  // Freeze the current strategy into open positions so they keep their exits.
-  await snapshotOpenPositions(env, bot.id, original.to_strategy_id);
+  const activeBotId = original.to_bot_id ?? original.bot_id;
+  const oldBotId = original.from_bot_id ?? original.bot_id;
 
-  const updatedBot = await env.DB.prepare(
-    `UPDATE bots SET strategy_id = ?, updated_at = CURRENT_TIMESTAMP
-      WHERE id = ? AND strategy_id = ?`,
-  )
-    .bind(previous.id, bot.id, original.to_strategy_id)
-    .run();
-  if (Number(updatedBot.meta?.changes ?? 0) === 0) {
-    throw new ImprovementError("Стратегия бота изменилась во время возврата — обновите страницу", 409);
+  // Legacy rows switched the strategy on the same bot (no separate bots).
+  if (activeBotId === oldBotId) {
+    const bot = await env.DB.prepare("SELECT id, name, strategy_id FROM bots WHERE id = ?")
+      .bind(activeBotId)
+      .first<{ id: number; name: string; strategy_id: number | null }>();
+    if (!bot) throw new ImprovementError("Бот не найден", 404);
+    if (Number(bot.strategy_id) !== original.to_strategy_id) {
+      throw new ImprovementError("Бот уже использует другую стратегию — возврат недоступен", 409);
+    }
+    return applyLegacySameBotRollback(env, original, bot, previous);
   }
 
-  // Rollback restores the name without the «улучш. ИИ #N» suffix.
-  const restoredName = stripImprovementSuffix(bot.name);
-  if (restoredName !== bot.name) {
-    await env.DB.prepare("UPDATE bots SET name = ? WHERE id = ?").bind(restoredName, bot.id).run();
+  const activeBot = await env.DB.prepare("SELECT * FROM bots WHERE id = ?")
+    .bind(activeBotId)
+    .first<any>();
+  if (!activeBot) throw new ImprovementError("Улучшенный бот не найден", 404);
+  if (Number(activeBot.strategy_id) !== original.to_strategy_id) {
+    throw new ImprovementError("Бот уже использует другую стратегию — возврат недоступен", 409);
+  }
+  const oldBot = await env.DB.prepare("SELECT * FROM bots WHERE id = ?")
+    .bind(oldBotId)
+    .first<any>();
+  if (!oldBot) throw new ImprovementError("Прежний бот не найден", 404);
+  if (Number(oldBot.strategy_id) !== original.from_strategy_id) {
+    throw new ImprovementError("Прежний бот уже использует другую стратегию", 409);
   }
 
-  const rollbackRow = await env.DB.prepare(
-    `INSERT INTO bot_strategy_switches
-       (bot_id, from_strategy_id, to_strategy_id, improvement_id, source, rollback_of, note)
-     VALUES (?, ?, ?, ?, 'rollback', ?, 'Возврат прежней стратегии') RETURNING id`,
-  )
-    .bind(
-      bot.id,
-      original.to_strategy_id,
-      previous.id,
-      original.improvement_id,
-      original.id,
-    )
-    .first<{ id: number }>();
-  const newId = Number(rollbackRow?.id || 0);
-  if (!newId) throw new ImprovementError("Не удалось записать возврат стратегии", 500);
+  // Freeze the improved clone into the active bot's open positions.
+  await snapshotOpenPositions(env, activeBotId, original.to_strategy_id);
 
-  await env.DB.prepare(
-    `UPDATE bot_strategy_switches SET reverted_at = CURRENT_TIMESTAMP WHERE id = ? AND reverted_at IS NULL`,
+  const claimed = await env.DB.prepare(
+    "UPDATE bot_strategy_switches SET reverted_at = CURRENT_TIMESTAMP WHERE id = ? AND reverted_at IS NULL",
   )
     .bind(original.id)
     .run();
+  if (Number(claimed.meta?.changes ?? 0) === 0) {
+    throw new ImprovementError("Переключение уже отменено", 409);
+  }
+
+  const activeStatus = String(activeBot.status || "stopped");
+  const oldStatus = String(oldBot.status || "stopped");
+  const resumeStatus = activeStatus === "running" ? "running" : oldStatus;
+  let activeStopped = false;
+  let newSwitchId = 0;
+  try {
+    const stopped = await env.DB.prepare(
+      "UPDATE bots SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+    )
+      .bind(activeBotId, original.to_strategy_id)
+      .run();
+    if (Number(stopped.meta?.changes ?? 0) === 0) {
+      throw new ImprovementError("Стратегия улучшенного бота изменилась во время возврата — обновите страницу", 409);
+    }
+    activeStopped = true;
+    const resumed = await env.DB.prepare(
+      "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+    )
+      .bind(resumeStatus, oldBotId, original.from_strategy_id)
+      .run();
+    if (Number(resumed.meta?.changes ?? 0) === 0) {
+      throw new ImprovementError("Прежний бот изменился во время возврата — обновите страницу", 409);
+    }
+    const rollbackRow = await env.DB.prepare(
+      `INSERT INTO bot_strategy_switches
+         (bot_id, from_bot_id, to_bot_id, from_strategy_id, to_strategy_id, improvement_id, source, rollback_of, note)
+       VALUES (?, ?, ?, ?, ?, ?, 'rollback', ?, 'Возврат прежней стратегии: улучшенный бот остановлен, прежний бот возобновлён') RETURNING id`,
+    )
+      .bind(
+        oldBotId,
+        activeBotId,
+        oldBotId,
+        original.to_strategy_id,
+        previous.id,
+        original.improvement_id,
+        original.id,
+      )
+      .first<{ id: number }>();
+    newSwitchId = Number(rollbackRow?.id || 0);
+    if (!newSwitchId) throw new Error("Не удалось записать возврат стратегии");
+  } catch (cause) {
+    if (activeStopped) {
+      await env.DB.prepare(
+        "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      )
+        .bind(activeStatus, activeBotId)
+        .run()
+        .catch(() => undefined);
+      await env.DB.prepare(
+        "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      )
+        .bind(oldStatus, oldBotId)
+        .run()
+        .catch(() => undefined);
+    }
+    await env.DB.prepare("UPDATE bot_strategy_switches SET reverted_at = NULL WHERE id = ?")
+      .bind(original.id)
+      .run()
+      .catch(() => undefined);
+    throw cause;
+  }
+
   if (original.improvement_id) {
     await env.DB.prepare(
       `UPDATE strategy_improvements
@@ -917,11 +1374,11 @@ export async function rollbackSwitch(
   await logEvent(
     env,
     "info",
-    `Бот «${bot.name}» возвращён на прежнюю стратегию «${previous.name}» (отмена переключения #${original.id})`,
-    bot.id,
+    `Улучшенный бот «${activeBot.name}» #${activeBotId} остановлен; бот «${oldBot.name}» #${oldBotId} возвращён на прежнюю стратегию «${previous.name}» (отмена переключения #${original.id})`,
+    oldBotId,
   );
 
-  const fresh = await getSwitch(env, newId);
+  const fresh = await getSwitch(env, newSwitchId);
   if (!fresh) throw new ImprovementError("Не удалось прочитать результат возврата", 500);
   return { switch: fresh };
 }
