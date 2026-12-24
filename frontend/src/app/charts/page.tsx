@@ -53,10 +53,13 @@ export default function ChartsPage() {
           api.listTickers("bybit", "USDT"),
         ]);
         if (cancelled) return;
-        setPositions(pos.filter((p) => p.status === "open"));
+        const openPositions = pos.filter((p) => p.status === "open");
+        setPositions(openPositions);
         setTrades(closed.items);
         setTickers(tick);
-        if (pos.length) setPositionId((current) => current ?? pos[0].id);
+        setPositionId((current) =>
+          openPositions.some((p) => p.id === current) ? current : openPositions[0]?.id ?? null,
+        );
         if (closed.items.length) setTradeId((current) => current ?? closed.items[0].id);
       } catch (error) {
         if (!cancelled) setListError(error instanceof Error ? error.message : "Не удалось загрузить списки");
