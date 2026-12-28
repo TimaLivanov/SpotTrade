@@ -95,6 +95,132 @@ export async function groqChat(
   throw lastError ?? new Error("Groq недоступен");
 }
 
+interface ChatOptions {
+  json?: boolean;
+  temperature?: number;
+  maxTokens?: number;
+}
+
+/** Provider/model used by the self-improvement loop (read-only diagnostics). */
+export function selfImproveInfo(env: Env): {
+  provider: "routerai" | "groq";
+  model: string;
+  base_url: string | null;
+  reasoning: string | null;
+  fallback_model: string;
+} {
+  const groqModel = env.GROQ_MODEL || "openai/gpt-oss-120b";
+  if (env.ROUTERAI_API_KEY) {
+    return {
+      provider: "routerai",
+      model: env.ROUTERAI_MODEL || "z-ai/glm-5.3",
+      base_url: (env.ROUTERAI_BASE_URL || "https://routerai.ru/api/v1").replace(/\/+$/, ""),
+      reasoning: env.ROUTERAI_REASONING || "low",
+      fallback_model: groqModel,
+    };
+  }
+  return { provider: "groq", model: groqModel, base_url: null, reasoning: null, fallback_model: groqModel };
+}
+
+export function selfImproveModel(env: Env): string {
+  return selfImproveInfo(env).model;
+}
+
+/**
+ * RouterAI (OpenAI-compatible) chat call used by the self-improvement loop.
+ * GLM-5.3 always thinks, so reasoning effort is forced low to save balance.
+ */
+export async function routerAiChat(
+  env: Env,
+  messages: Message[],
+  options: ChatOptions = {},
+): Promise<string> {
+  if (!env.ROUTERAI_API_KEY) throw new Error("ROUTERAI_API_KEY не настроен");
+  const base = (env.ROUTERAI_BASE_URL || "https://routerai.ru/api/v1").replace(/\/+$/, "");
+  const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
+  const reasoning = env.ROUTERAI_REASONING ?? "low";
+  const sendReasoning = Boolean(reasoning) && (model.includes("glm") || Boolean(env.ROUTERAI_REASONING));
+  const variants = [true, false].filter((withJson) => (withJson ? Boolean(options.json) : true));
+  let lastError: Error | null = null;
+
+  for (const withJson of variants) {
+    noteSubrequests(1);
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 20_000);
+    let response: Response;
+    let data: any = null;
+    try {
+      response = await fetch(`${base}/chat/completions`, {
+        method: "POST",
+        signal: controller.signal,
+        headers: {
+          Authorization: `Bearer ${env.ROUTERAI_API_KEY}`,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          model,
+          messages,
+          temperature: options.temperature ?? 0.3,
+          max_tokens: options.maxTokens ?? 900,
+          ...(sendReasoning ? { reasoning_effort: reasoning } : {}),
+          ...(withJson ? { response_format: { type: "json_object" } } : {}),
+        }),
+      });
+      data = await response.json().catch(() => null);
+    } catch (cause) {
+      lastError = new Error(
+        cause instanceof Error && cause.name === "AbortError"
+          ? "RouterAI не ответил за 20 секунд"
+          : cause instanceof Error
+            ? cause.message
+            : String(cause),
+      );
+      if (withJson) continue;
+      throw lastError;
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!response.ok) {
+      const message = data?.error?.message || `RouterAI HTTP ${response.status}`;
+      lastError = new Error(message);
+      // Some providers reject json_object mode: retry once as plain text.
+      if (withJson && response.status === 400 && /response.?format|json/i.test(message)) continue;
+      throw lastError;
+    }
+    const content = data?.choices?.[0]?.message?.content;
+    if (!content) {
+      lastError = new Error("RouterAI вернул пустой ответ");
+      if (withJson) continue;
+      throw lastError;
+    }
+    return content as string;
+  }
+  throw lastError ?? new Error("RouterAI недоступен");
+}
+
+/**
+ * Self-improvement chat: RouterAI/GLM-5.3 first, Groq as a safety fallback.
+ * Returns the model that actually answered so bot_analyses.model is honest.
+ */
+export async function selfImproveChat(
+  env: Env,
+  messages: Message[],
+  options: ChatOptions = {},
+): Promise<{ content: string; model: string; provider: "routerai" | "groq" }> {
+  if (env.ROUTERAI_API_KEY) {
+    const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
+    try {
+      const content = await routerAiChat(env, messages, options);
+      return { content, model, provider: "routerai" };
+    } catch (error) {
+      console.warn("RouterAI failed for self-improvement, falling back to Groq:", error instanceof Error ? error.message : String(error));
+    }
+  }
+  const content = await groqChat(env, messages, options);
+  return { content, model: env.GROQ_MODEL || "openai/gpt-oss-120b", provider: "groq" };
+}
+
 /**
  * Pull the first JSON object out of a model reply. Models wrap JSON in prose,
  * fences or trailing commentary even in json_object mode; a strict parse then

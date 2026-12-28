@@ -264,22 +264,30 @@ export async function autoSelectCoins(
     return { skipped: `нет дневных данных по пулу (${pool.length} монет) — состав не изменён` };
   }
 
-  const kept: string[] = [];
+  const heldSet = new Set(openSymbols);
+  const keptSet = new Set<string>();
   const removed: AutoSelectChange[] = [];
   const held: AutoSelectChange[] = [];
   const added: AutoSelectChange[] = [];
   const fmt = (v: number) => `${v.toFixed(2)}×`;
 
+  // Open positions always stay until they are closed, even if the coin is
+  // forbidden now (another bot, weaker than BTC): selling a winner only to
+  // satisfy the list is worse. They may temporarily push the list over `count`.
+  for (const symbol of heldSet) {
+    if (keptSet.has(symbol)) continue;
+    keptSet.add(symbol);
+    held.push({ symbol, rs: rs.get(symbol) ?? null, reason: "открытая позиция" });
+  }
+
+  // Current coins that pass every filter are candidates to stay, provided they
+  // are not far outside the target rank (hysteresis). Invalid ones are dropped
+  // with the exact reason.
+  const eligibleCurrent = new Set<string>();
   for (const symbol of current) {
+    if (heldSet.has(symbol)) continue;
     const value = rs.get(symbol) ?? null;
     const r = rank.get(symbol);
-    if (openSymbols.has(symbol)) {
-      // An open position always stays until it is closed, even if the coin is
-      // forbidden now — selling a winner only to satisfy the list is worse.
-      held.push({ symbol, rs: value, reason: "открытая позиция" });
-      kept.push(symbol);
-      continue;
-    }
     if (forbidden.has(symbol)) {
       removed.push({ symbol, rs: null, reason: "монета уже у другого бота (непересекающийся список)" });
       continue;
@@ -324,22 +332,38 @@ export async function autoSelectCoins(
       removed.push({ symbol, rs: value, reason: `ранг ${r} — вне топ-${count + HYSTERESIS}` });
       continue;
     }
-    kept.push(symbol);
+    eligibleCurrent.add(symbol);
   }
-  for (const symbol of target) {
-    if (kept.includes(symbol)) continue;
-    if (kept.length >= count) break;
+
+  // Fill the remaining slots up to exactly `count` from the strongest eligible
+  // candidates (the target top-up plus current coins inside hysteresis).
+  const candidatePool = new Set<string>([...target, ...eligibleCurrent]);
+  const rankedPool = [...candidatePool].filter((s) => !keptSet.has(s)).sort(
+    (a, b) => (rank.get(a) ?? 10_000) - (rank.get(b) ?? 10_000),
+  );
+  for (const symbol of rankedPool) {
+    if (keptSet.size >= count) break;
+    keptSet.add(symbol);
+    if (current.includes(symbol)) continue;
     const coinStyle = config.kind === "profile" ? styles.get(symbol)?.style : requiredStyle;
     added.push({
       symbol,
       rs: rs.get(symbol) ?? null,
       reason: `ранг ${rank.get(symbol)} по силе за ${windowDays} дн.${coinStyle ? ` · стиль «${styleLabel(coinStyle)}»` : ""}`,
     });
-    kept.push(symbol);
   }
+  // Current coins that passed the filters but fell outside the capped list.
+  for (const symbol of current) {
+    if (keptSet.has(symbol) || removed.some((c) => c.symbol === symbol)) continue;
+    removed.push({
+      symbol,
+      rs: rs.get(symbol) ?? null,
+      reason: `ранг ${rank.get(symbol) ?? "—"} — вне топ-${count}`,
+    });
+  }
+  const kept = [...keptSet];
   // Strongest first; coins without a reading (held with no data) go last.
   kept.sort((a, b) => (rank.get(a) ?? 10_000) - (rank.get(b) ?? 10_000));
-  const heldSet = new Set(held.map((c) => c.symbol));
   const composition: AutoSelectChange[] = kept.map((symbol) => ({
     symbol,
     rs: rs.get(symbol) ?? null,
@@ -414,7 +438,9 @@ export async function runAutoSelectForBot(env: Env, botId: number): Promise<Auto
     .first<ExchangeAccount>();
   if (!account) throw new Error("Биржевой аккаунт не найден");
   const config = await resolveBotConfig(env, bot);
-  const { results } = await env.DB.prepare("SELECT DISTINCT symbol FROM positions WHERE bot_id = ?")
+  const { results } = await env.DB.prepare(
+    "SELECT DISTINCT symbol FROM positions WHERE bot_id = ? AND status = 'open' AND amount > 0",
+  )
     .bind(botId)
     .all<{ symbol: string }>();
   const open = new Set(results.map((r) => toCanonicalSymbol(r.symbol)));

@@ -10,7 +10,11 @@ import {
   rejectImprovement,
   rollbackSwitch,
   type ImprovementView,
+  type SwitchEvaluationItem,
+  type SwitchProgressItem,
 } from "./improvements";
+import { learningOverview } from "./learning";
+import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
 export async function tgSend(
   env: Env,
@@ -141,6 +145,246 @@ export async function sendImprovementProposal(env: Env, improvement: Improvement
   }
 }
 
+function gateForecastText(gate: unknown): string {
+  const g = gate as any;
+  if (!g) return "бэктест не выполнялся";
+  if (g.lessons_only) return "числовые параметры не менялись → проверка только по урокам и сделкам испытания";
+  const periods = g.periods;
+  if (periods?.A?.candidate && periods?.B?.candidate) {
+    const part = (period: any) =>
+      `PF ${Number(period.before?.profit_factor ?? 0).toFixed(2)}→${Number(period.candidate?.profit_factor ?? 0).toFixed(2)}, ` +
+      `net ${Number(period.before?.net_pnl ?? 0).toFixed(1)}→${Number(period.candidate?.net_pnl ?? 0).toFixed(1)}`;
+    const stress = g.stress?.candidate
+      ? `, стресс комиссий net ${Number(g.stress.candidate.net_pnl ?? 0).toFixed(1)} / PF ${Number(g.stress.candidate.profit_factor ?? 0).toFixed(2)}`
+      : "";
+    return (
+      `бэктест A/B (${Array.isArray(g.symbols) ? g.symbols.length : 0} монет, ${Number(g.thresholds?.days ?? 90)} дн.): ` +
+      `A ${part(periods.A)}; B ${part(periods.B)}${stress}`
+    );
+  }
+  return String(g.reason || "нет данных бэктеста").slice(0, 500);
+}
+
+/** Aligned «до / после» table for Telegram (HTML <pre> is monospace). */
+export function formatBeforeAfterTable(before: ClosedTradeStats, after: ClosedTradeStats): string {
+  const signed = (n: number, digits = 2) => `${n >= 0 ? "+" : ""}${n.toFixed(digits)}`;
+  const line = (label: string, a: string, b: string, delta: string) =>
+    `${label.padEnd(14)} ${a.padStart(8)} ${b.padStart(8)} ${delta.padStart(8)}`;
+  const lines = [
+    line("метрика", "до", "после", "Δ"),
+    line("Сделок", String(before.count), String(after.count), signed(after.count - before.count, 0)),
+    line("Net USDT", before.total.toFixed(2), after.total.toFixed(2), signed(after.total - before.total)),
+    line("WinRate %", before.win_rate_pct.toFixed(1), after.win_rate_pct.toFixed(1), signed(after.win_rate_pct - before.win_rate_pct, 1)),
+    line("PF", before.profit_factor.toFixed(2), after.profit_factor.toFixed(2), signed(after.profit_factor - before.profit_factor)),
+    line("Средняя", before.avg.toFixed(2), after.avg.toFixed(2), signed(after.avg - before.avg)),
+    line("Max DD %", before.max_drawdown_pct.toFixed(1), after.max_drawdown_pct.toFixed(1), signed(after.max_drawdown_pct - before.max_drawdown_pct, 1)),
+    line("Худш. серия", String(before.max_losing_streak), String(after.max_losing_streak), signed(after.max_losing_streak - before.max_losing_streak, 0)),
+    line("Комиссии", before.fees.toFixed(2), after.fees.toFixed(2), signed(after.fees - before.fees)),
+  ];
+  return `<pre>${lines.join("\n")}</pre>`;
+}
+
+/** Weakest actionable slices of the old strategy (enough trades to trust). */
+export function formatWeakSlices(slices: MarketSlices | undefined, limit = 3): string {
+  if (!slices) return "";
+  const dims: Array<[string, SliceStat[]]> = [
+    ["Время выхода", slices.by_exit_hour_msk],
+    ["Удержание", slices.by_holding],
+    ["Причина выхода", slices.by_exit_reason],
+    ["Монета", slices.by_symbol],
+    ["Режим BTC", slices.by_btc_regime],
+    ["Тренд 4h", slices.by_trend4h],
+  ];
+  const rows = dims
+    .flatMap(([label, list]) => list.filter((s) => s.actionable).map((s) => ({ label, ...s })))
+    .sort((a, b) => a.net - b.net)
+    .slice(0, limit);
+  if (!rows.length) {
+    return `Срезов с выборкой ≥ ${slices.min_slice_trades} сделок пока нет — выводы по условиям рынка не делаются.`;
+  }
+  return rows
+    .map(
+      (s) =>
+        `• ${escapeHtml(s.label)} «${escapeHtml(s.key)}»: ${s.trades} сделок, net ${s.net.toFixed(2)}, ` +
+        `WR ${s.win_rate_pct.toFixed(1)}%, PF ${s.profit_factor.toFixed(2)}`,
+    )
+    .join("\n");
+}
+
+function trialResultMarkup(improvementId: number | null, text: string): string {
+  return (
+    `<b>Критерий подтверждения (объявлен заранее):</b>\n` +
+    `${escapeHtml(text)}\n` +
+    `Минимум 10 закрытых сделок (или срок 14 дней): net > 0, средняя сделка лучше прежней, ` +
+    `PF ≥ 1.0 и не хуже прежнего, просадка и худшая серия убытков не хуже. ` +
+    `Если условия не выполнены — автоматический откат на прежнюю стратегию.` +
+    (improvementId ? "" : "")
+  );
+}
+
+/** Telegram card when an automatic trial starts on the improved clone. */
+export async function sendLearningTrialStarted(env: Env, improvement: ImprovementView): Promise<boolean> {
+  const switchRow = await env.DB.prepare(
+    "SELECT id FROM bot_strategy_switches WHERE improvement_id = ? AND source = 'auto_improvement' ORDER BY id DESC LIMIT 1",
+  )
+    .bind(improvement.id)
+    .first<{ id: number }>();
+  const switchId = switchRow?.id == null ? null : Number(switchRow.id);
+  const changesText = improvement.changes.length
+    ? improvement.changes
+        .slice(0, 6)
+        .map(
+          (change) =>
+            `• ${escapeHtml(change.label)}: ${escapeHtml(String(change.from))} → <b>${escapeHtml(String(change.to))}</b>` +
+            (change.reason ? ` — ${escapeHtml(change.reason).slice(0, 160)}` : ""),
+        )
+        .join("\n")
+    : `— только уроки ИИ${improvement.lesson_ids.length ? ` (${improvement.lesson_ids.length} шт.)` : ""}`;
+  const text =
+    `🧪 <b>Старт испытания улучшения</b>\n` +
+    `Бот: <b>${escapeHtml(improvement.bot_name || `#${improvement.bot_id}`)}</b>\n` +
+    `Стратегия: ${escapeHtml(improvement.source_strategy_name || `#${improvement.source_strategy_id}`)} → ` +
+    `<b>${escapeHtml(improvement.clone_strategy_name || "улучшенная копия")}</b>\n` +
+    `Закрыто с прошлого разбора: ${improvement.closed_since}, убыточных: ${improvement.losses_since}\n\n` +
+    (improvement.summary ? `<b>Почему:</b> ${escapeHtml(improvement.summary)}\n\n` : "") +
+    `<b>Что меняем:</b>\n${changesText}\n\n` +
+    `<b>Прогноз проверки:</b> ${escapeHtml(gateForecastText(improvement.gate))}\n\n` +
+    trialResultMarkup(improvement.id, improvement.trial_until ? `до ${improvement.trial_until} UTC` : "срок 14 дней") +
+    (switchId ? `\n\nИспытание №${switchId} можно отменить кнопкой ниже.` : "");
+  try {
+    await sendToAdmin(
+      env,
+      text,
+      switchId
+        ? {
+            inline_keyboard: [[{ text: "↩️ Отменить сейчас (откат)", callback_data: `impr:rollback:${switchId}` }]],
+          }
+        : undefined,
+    );
+    return true;
+  } catch (error) {
+    await logEvent(
+      env,
+      "warning",
+      `Telegram: не удалось отправить старт испытания #${improvement.id} (${error instanceof Error ? error.message : error})`,
+      improvement.bot_id,
+    );
+    return false;
+  }
+}
+
+/** Telegram card with an intermediate trial status (task delivered once). */
+export async function sendLearningProgress(env: Env, item: SwitchProgressItem): Promise<boolean> {
+  const text =
+    `⏳ <b>Промежуточный статус испытания</b>\n` +
+    `Бот: <b>${escapeHtml(item.bot_name)}</b>` +
+    (item.improvement_id ? ` · улучшение #${item.improvement_id}` : "") +
+    `\nЗакрыто сделок: <b>${item.after.count}/${item.min_trades}</b>\n` +
+    `\n<b>До / сейчас:</b>\n${formatBeforeAfterTable(item.before, item.after)}\n` +
+    (item.trial_until ? `\nСрок испытания до: ${item.trial_until} UTC` : "") +
+    `\n\nОценка — после ${item.min_trades} закрытых сделок или по истечении срока; решение примет детерминированный код.`;
+  try {
+    await sendToAdmin(env, text);
+    return true;
+  } catch (error) {
+    await logEvent(
+      env,
+      "warning",
+      `Telegram: не удалось отправить промежуточный статус #${item.switch_id} (${error instanceof Error ? error.message : error})`,
+      null,
+    );
+    return false;
+  }
+}
+
+/** Final Telegram card: trial confirmed / rolled back automatically. */
+export async function sendLearningTrialResult(env: Env, item: SwitchEvaluationItem): Promise<boolean> {
+  const kept = item.verdict === "kept";
+  const checks = item.criteria?.checks?.length
+    ? item.criteria.checks
+        .map((check: { name: string; ok: boolean; detail: string }) => `${check.ok ? "✅" : "❌"} ${escapeHtml(check.name)}: ${escapeHtml(check.detail)}`)
+        .join("\n")
+    : "";
+  const text =
+    (kept
+      ? `✅ <b>Автоулучшение подтверждено окончательно</b>\n`
+      : `↩️ <b>Автоулучшение не подтвердилось — выполнен авто-откат</b>\n`) +
+    `Бот: <b>${escapeHtml(item.bot_name)}</b>` +
+    (item.improvement_id ? ` · улучшение #${item.improvement_id}` : "") +
+    `\nПрежняя стратегия: #${item.source_strategy_id}; улучшенная: #${item.clone_strategy_id}\n\n` +
+    `<b>Отчёт «до / после»:</b>\n${formatBeforeAfterTable(item.before, item.after)}\n\n` +
+    (item.before_slices
+      ? `<b>Слабые места прежней стратегии (срезы ≥ ${item.before_slices.min_slice_trades} сделок):</b>\n` +
+        `${formatWeakSlices(item.before_slices)}\n\n`
+      : "") +
+    `<b>Факты испытания:</b>\n${escapeHtml(item.reason)}\n\n` +
+    (checks ? `<b>Проверка критериев:</b>\n${checks}\n\n` : "") +
+    (kept
+      ? `Прежняя стратегия скрыта в архив; улучшенная оставлена в работе.`
+      : `Выполнен автоматический откат: бот возвращён на прежнюю стратегию, улучшенная копия скрыта в архив.`);
+  try {
+    await sendToAdmin(env, text);
+    if (item.improvement_id) {
+      await env.DB.prepare(
+        "UPDATE strategy_improvements SET notified_result_at = CURRENT_TIMESTAMP WHERE id = ?",
+      )
+        .bind(item.improvement_id)
+        .run()
+        .catch(() => undefined);
+    }
+    return true;
+  } catch (error) {
+    await logEvent(
+      env,
+      "warning",
+      `Telegram: не удалось отправить итог испытания #${item.switch_id} (${error instanceof Error ? error.message : error})`,
+      null,
+    );
+    return false;
+  }
+}
+
+async function learningText(env: Env): Promise<string> {
+  const overview = await learningOverview(env, { limit: 10 });
+  const statusLine = Object.entries(overview.summary || {})
+    .map(([status, count]) => `${status}: ${count}`)
+    .join(", ");
+  const activeLessons = overview.lessons.filter((lesson) => lesson.status === "active");
+  const lessonsText = activeLessons.length
+    ? activeLessons
+        .slice(0, 6)
+        .map((lesson) => {
+          const impact = lesson.impact
+            ? ` — заблокировано ${lesson.impact.blocked}, предотвращено убытков ${lesson.impact.prevented_loss}, упущено прибыли ${lesson.impact.missed_profit}`
+            : "";
+          return `• #${lesson.id}${lesson.strategy_id ? ` (стр. #${lesson.strategy_id})` : ""} ${escapeHtml(lesson.text.slice(0, 160))}${impact}`;
+        })
+        .join("\n")
+    : "— активных уроков нет";
+  const improvementsText = overview.improvements.length
+    ? overview.improvements
+        .slice(0, 6)
+        .map((item: any) => {
+          const evaluation = item.evaluation?.reason ? ` — ${escapeHtml(String(item.evaluation.reason).slice(0, 160))}` : "";
+          return `• #${item.id} бот #${item.bot_id}: ${escapeHtml(item.status)}${evaluation}`;
+        })
+        .join("\n")
+    : "— пока нет";
+  const journalText = overview.journal.length
+    ? overview.journal
+        .slice(0, 6)
+        .map((row) => `• ${row.created_at} ${escapeHtml(row.kind)}: ${escapeHtml(row.title.slice(0, 140))}`)
+        .join("\n")
+    : "— журнал пуст";
+  return (
+    `🧠 <b>Обучение и самоулучшение</b>\n` +
+    `Улучшения: ${escapeHtml(statusLine || "нет данных")}\n\n` +
+    `<b>Активные уроки (${activeLessons.length}):</b>\n${lessonsText}\n\n` +
+    `<b>Последние улучшения:</b>\n${improvementsText}\n\n` +
+    `<b>Журнал обучения:</b>\n${journalText}`
+  );
+}
+
 async function answerCallback(env: Env, id: string, text: string): Promise<void> {
   if (!env.TELEGRAM_BOT_TOKEN) return;
   try {
@@ -163,6 +407,9 @@ const mainKeyboard = {
     [
       { text: "🤖 Боты", callback_data: "bots" },
       { text: "📈 Сделки", callback_data: "trades" },
+    ],
+    [
+      { text: "🧠 Обучение", callback_data: "learning" },
     ],
     [
       { text: "▶️ Запустить всех", callback_data: "start_all" },
@@ -255,6 +502,7 @@ async function handleCallback(env: Env, chatId: string, data: string): Promise<v
   if (data === "positions") return tgSend(env, chatId, await positionsText(env));
   if (data === "trades") return tgSend(env, chatId, await tradesText(env));
   if (data === "bots") return tgSend(env, chatId, await botsText(env), mainKeyboard);
+  if (data === "learning") return tgSend(env, chatId, await learningText(env), mainKeyboard);
   if (data === "start_all") {
     await env.DB.prepare("UPDATE bots SET status = 'running', updated_at = CURRENT_TIMESTAMP").run();
     await setSetting(env.DB, "trading_enabled", "1");
@@ -295,6 +543,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
       "/trades — последние сделки\n" +
       "/signal &lt;текст&gt; — разобрать сигнал\n" +
       "/ask &lt;вопрос&gt; — ИИ-аналитик\n" +
+      "/learning — обучение: уроки, улучшения, журнал\n" +
       "/kill — выключить торговлю\n" +
       "/resume — включить торговлю\n\n" +
       "Этот чат привязан для уведомлений.";
@@ -306,6 +555,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
   if (command === "/positions") return tgSend(env, chatId, await positionsText(env));
   if (command === "/fix_take_profit") return tgSend(env, chatId, await fixTakeProfitText(env));
   if (command === "/trades") return tgSend(env, chatId, await tradesText(env));
+  if (command === "/learning") return tgSend(env, chatId, await learningText(env), mainKeyboard);
 
   if (command === "/start_bot" || command === "/stop_bot") {
     const running = command === "/start_bot";

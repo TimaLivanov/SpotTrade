@@ -1,10 +1,27 @@
-import { logEvent } from "./db";
+import { logEvent, getSetting, setSetting } from "./db";
 import { subrequestBudgetLeft } from "./exchanges";
 import { fetchCandleHistory } from "./exchanges";
-import { backtestPortfolio } from "./backtest";
+import { backtestPortfolio, BACKTEST_FEE_PCT, BACKTEST_SLIPPAGE_PCT } from "./backtest";
+import {
+  closedTradeSlices,
+  closedTradeStats,
+  compactSlices,
+  evaluateTrialOutcome,
+  logLearning,
+  MIN_LESSON_TRADE_REFS,
+  MIN_SLICE_TRADES,
+  MIN_STRATEGY_CHANGE_TRADES,
+  TRIAL_MAX_DAYS,
+  validateAutoLessons,
+  type ClosedTradeStats,
+  type LessonCandidate,
+  type MarketSlices,
+  type TrialCriteria,
+} from "./learning";
 import {
   analyzeBot,
   applyChanges,
+  DEFAULT_REVIEW_TRADES,
   describeChanges,
   recordVersion,
   setSuggestionStatus,
@@ -49,6 +66,11 @@ export interface ImprovementView {
   losses_since: number;
   note: string | null;
   open_positions: number;
+  gate: unknown;
+  evaluation: unknown;
+  lesson_ids: number[];
+  trial_started_at: string | null;
+  trial_until: string | null;
   created_at: string;
   resolved_at: string | null;
 }
@@ -103,12 +125,12 @@ function dbTimeMs(value: unknown): number {
 function humanizeImprovementError(message: string): string {
   const text = String(message || "").trim();
   if (/request too large|tokens per min|\bTPM\b|rate.?limit|429|too many requests/i.test(text)) {
-    return "ИИ временно недоступен: превышен лимит запросов Groq (tokens per minute). Попробуем позже, сделки не потеряны.";
+    return "ИИ временно недоступен: превышен лимит запросов (tokens per minute). Попробуем позже, сделки не потеряны.";
   }
   if (/timeout|timed out|aborted/i.test(text)) {
     return "ИИ не ответил вовремя (таймаут запроса). Попробуем позже.";
   }
-  if (/ENCRYPTION_KEY|GROQ_API_KEY|not configured/i.test(text)) {
+  if (/ENCRYPTION_KEY|GROQ_API_KEY|ROUTERAI_API_KEY|not configured/i.test(text)) {
     return `Ошибка настройки сервера: ${text}`;
   }
   return text || "Неизвестная ошибка";
@@ -122,6 +144,7 @@ function stripImprovementSuffix(name: string): string {
 
 function rowToImprovement(row: any): ImprovementView {
   const changes = parseJson<unknown>(row.changes, []);
+  const lessonIds = parseJson<unknown>(row.lesson_ids, []);
   return {
     id: Number(row.id),
     bot_id: Number(row.bot_id),
@@ -140,6 +163,11 @@ function rowToImprovement(row: any): ImprovementView {
     losses_since: Number(row.losses_since || 0),
     note: row.note ?? null,
     open_positions: Number(row.open_positions || 0),
+    gate: parseJson(row.gate, null),
+    evaluation: parseJson(row.evaluation, null),
+    lesson_ids: Array.isArray(lessonIds) ? lessonIds.map(Number).filter((n) => Number.isInteger(n)) : [],
+    trial_started_at: row.trial_started_at ?? null,
+    trial_until: row.trial_until ?? null,
     created_at: row.created_at,
     resolved_at: row.resolved_at ?? null,
   };
@@ -236,6 +264,14 @@ const STOP_WIDENING_PATHS = new Set([
   "exit.stopLossPct",
 ]);
 
+const RISK_INCREASE_PATHS = new Set([
+  "indicators.adaptive.bearSizeFactor",
+  "risk.riskPerTradePct",
+  "risk.maxPositionQuotePct",
+  "risk.maxOpenTrades",
+  "risk.dailyLossLimitPct",
+]);
+
 /**
  * Fact check before an improvement may be applied automatically.
  * The stop-widening advice from analysis #5 was wrong: all losing trades kept
@@ -243,21 +279,47 @@ const STOP_WIDENING_PATHS = new Set([
  * A wider stop is accepted only when most losing trades actually recovered
  * back to entry within 24 h after the exit (post_exit_returned_to_entry),
  * and every change must point at the trades that were really analysed.
+ * Deterministic hard limits stay on top of that: initialStopMult never goes
+ * above 0.75 and no risk limit may be loosened.
  */
 export function validateAutoChanges(
   changes: SuggestionChange[],
   facts: AnalysisFact[],
+  options: { closedTrades?: number } = {},
 ): { accepted: SuggestionChange[]; rejected: Array<{ change: SuggestionChange; reason: string }> } {
   const accepted: SuggestionChange[] = [];
   const rejected: Array<{ change: SuggestionChange; reason: string }> = [];
+  const closedTrades = options.closedTrades;
+  if (closedTrades != null && closedTrades < MIN_STRATEGY_CHANGE_TRADES) {
+    const reason =
+      `выборка ${closedTrades} закрытых сделок < ${MIN_STRATEGY_CHANGE_TRADES}: ` +
+      `менять числовые параметры всей стратегии запрещено (защита от подгонки под шум)`;
+    return { accepted, rejected: changes.map((change) => ({ change, reason })) };
+  }
   const analyzedIds = new Set(facts.map((f) => f.trade_id));
   const withPostExit = facts.filter((f) => f.post_exit_bars > 0 && f.post_exit_returned_to_entry !== null);
   const recovered = withPostExit.filter((f) => f.post_exit_returned_to_entry === true).length;
   const stopsWiderIsJustified =
-    withPostExit.length >= 2 && recovered > withPostExit.length / 2;
+    withPostExit.length >= MIN_SLICE_TRADES && recovered > withPostExit.length / 2;
 
   for (const change of changes) {
-    if (STOP_WIDENING_PATHS.has(change.path) && Number(change.to) > Number(change.from)) {
+    const from = Number(change.from);
+    const to = Number(change.to);
+    if (change.path === "indicators.adaptive.initialStopMult" && to > 0.75 && to > from) {
+      rejected.push({
+        change,
+        reason: "initialStopMult нельзя повышать выше 0.75 ATR — жёсткий лимит",
+      });
+      continue;
+    }
+    if (RISK_INCREASE_PATHS.has(change.path) && to > from) {
+      rejected.push({
+        change,
+        reason: "увеличение риска/лимита запрещено (можно только снижать)",
+      });
+      continue;
+    }
+    if (STOP_WIDENING_PATHS.has(change.path) && to > from) {
       if (!stopsWiderIsJustified) {
         rejected.push({
           change,
@@ -269,17 +331,20 @@ export function validateAutoChanges(
         continue;
       }
     }
-    if (change.trade_ids.length > 0 && !change.trade_ids.some((id) => analyzedIds.has(id))) {
+    const referenced = new Set(change.trade_ids.map(Number).filter((id) => analyzedIds.has(id)));
+    if (change.trade_ids.length > 0 && referenced.size === 0) {
       rejected.push({
         change,
         reason: "ссылается на сделки, которых не было в разборе",
       });
       continue;
     }
-    if (change.trade_ids.length === 0 && facts.length > 0) {
+    if (referenced.size < MIN_LESSON_TRADE_REFS) {
       rejected.push({
         change,
-        reason: "нет ссылки ни на одну разобранную сделку (совет не подтверждён фактами)",
+        reason:
+          `изменение подтверждено ${referenced.size} разобранными сделками, ` +
+          `нужно минимум ${MIN_LESSON_TRADE_REFS} (защита от подгонки под шум)`,
       });
       continue;
     }
@@ -338,58 +403,180 @@ export interface AutoImproveSummary {
   checked: number;
   created: ImprovementView[];
   applied: Array<{ improvement: ImprovementView; switch: SwitchView }>;
+  gate_rejected_items: ImprovementView[];
   no_changes: number;
   failed: number;
   skipped: number;
+  skipped_pilot: number;
   skipped_budget: number;
   gate_rejected: number;
+  evaluated: SwitchEvaluationItem[];
+  progress: SwitchProgressItem[];
+}
+
+/** Keeps the continuous pilot lineage: an auto-switched replacement bot inherits the slot. */
+async function addPilotBot(env: Env, newBotId: number): Promise<void> {
+  try {
+    const raw = await getSetting(env.DB, "learning_pilot_bots", "");
+    const ids = String(raw || "")
+      .split(/[^0-9]+/)
+      .map((part) => Number(part))
+      .filter((n) => Number.isInteger(n) && n > 0);
+    if (!ids.length || ids.includes(newBotId)) return;
+    ids.push(newBotId);
+    await setSetting(env.DB, "learning_pilot_bots", ids.join(","));
+  } catch {
+    // membership transfer is best-effort diagnostics; never break the switch
+  }
+}
+
+async function pilotBotIds(env: Env): Promise<Set<number>> {
+  const raw = await getSetting(env.DB, "learning_pilot_bots", "");
+  return new Set(
+    String(raw || "")
+      .split(/[^0-9]+/)
+      .map((part) => Number(part))
+      .filter((n) => Number.isInteger(n) && n > 0),
+  );
 }
 
 // ---------------------------------------------------------------------------
 // Backtest gate: an automatic change is applied only when a replay on real
-// history shows it is better than the current config.
+// history shows it is robust, not merely lucky on one window.
 //
-// Kept small on purpose: a worker invocation has CPU/budget for roughly one
-// 4-coin replay, so the gate replays up to 3 coins for 60 days twice (baseline
-// and candidate) using the shared candle_cache and never blocks the cycle when
-// history is unavailable.
+// The gate splits the loaded 90-day history into two independent periods
+// (A = older half, B = newer half), runs baseline and candidate on both and
+// rejects the change unless:
+//   • both periods have enough trades (scaled from the 9-coin/185-day bar),
+//     positive net, PF >= 1.3, no worse drawdown/losing streak than base;
+//   • PF in each period is not worse than the current config;
+//   • the combined net is strictly better than the current config;
+//   • a cost stress test (fees 0.15 %, slippage 0.10 % per side) stays
+//     profitable.
+// History comes from the shared D1 candle_cache first; a cold cache fetches
+// at most GATE_FETCH_SYMBOLS new symbols per run, so the pool grows to the
+// 9-coin target over subsequent reviews without burning the 50-request budget.
 // ---------------------------------------------------------------------------
 
-export const GATE_DAYS = 60;
-export const GATE_SYMBOLS = 3;
+export const GATE_DAYS = 90;
+export const GATE_SYMBOLS = 9;
+const GATE_FETCH_SYMBOLS = 3;
+const GATE_MIN_SYMBOLS = 3;
 const GATE_CACHE_BARS = 2280; // 90 days + warm-up, shared with /backtest/run keys
-const GATE_CACHE_TTL_MS = 6 * 60 * 60_000;
+const GATE_CACHE_TTL_MS = 7 * 24 * 60 * 60_000;
 const GATE_WARMUP = 120;
+const GATE_MIN_PF = 1.3;
+const GATE_MAX_DD_EXTRA = 5;
+const GATE_STRESS_FEE_PCT = 0.15;
+const GATE_STRESS_SLIPPAGE_PCT = 0.1;
 
 interface GateReportStats {
   symbols: number;
+  days: number;
   trades: number;
   net_pnl: number;
+  gross_win: number;
+  gross_loss: number;
+  fees: number;
+  profit_factor: number;
   max_drawdown_pct: number;
   win_rate: number;
+  max_losing_streak: number;
 }
 
 export interface BacktestGateResult {
   evaluated: boolean;
   passed: boolean;
+  lessons_only?: boolean;
   reason: string;
   symbols: string[];
+  periods?: {
+    A: { before: GateReportStats; candidate: GateReportStats };
+    B: { before: GateReportStats; candidate: GateReportStats };
+  };
+  stress?: { before?: GateReportStats; candidate: GateReportStats };
+  thresholds?: { min_pf: number; symbols_target: number; days: number; stress_fee_pct: number; stress_slippage_pct: number };
   baseline?: GateReportStats;
   candidate?: GateReportStats;
 }
 
-function gateStats(report: { stats: any }): GateReportStats {
+function r2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function gateStats(report: { stats: any; trades?: any[] }): GateReportStats {
+  let streak = 0;
+  let maxStreak = 0;
+  for (const trade of report.trades || []) {
+    if (Number(trade.net_pnl || 0) < 0) {
+      streak += 1;
+      if (streak > maxStreak) maxStreak = streak;
+    } else {
+      streak = 0;
+    }
+  }
+  const grossWin = Number(report.stats.gross_pnl || 0) >= 0
+    ? Number(report.stats.gross_pnl || 0) + Number(report.stats.fees || 0)
+    : 0;
+  // Backtest stats carry gross_pnl, fees, net_pnl: net = gross - fees, so the
+  // winning side is reconstructed from net and the loss side from fees.
+  const net = Number(report.stats.net_pnl || 0);
+  const fees = Number(report.stats.fees || 0);
+  const gross = net + fees;
+  const pfFromStats = report.stats.profit_factor == null ? null : Number(report.stats.profit_factor);
+  const losses = Number(report.stats.losses || 0);
+  let grossWinCalc = grossWin;
+  let grossLossCalc = Math.max(0, gross - grossWinCalc);
+  if (pfFromStats !== null && pfFromStats > 0 && pfFromStats < 99) {
+    // Use winner/loser sums from the trade list when available for an exact
+    // gross win / gross loss split (needed for combined PF over A+B).
+    const trades = report.trades || [];
+    if (trades.length) {
+      grossWinCalc = trades.filter((t: any) => Number(t.net_pnl || 0) > 0).reduce((s: number, t: any) => s + Number(t.net_pnl || 0), 0);
+      grossLossCalc = Math.abs(trades.filter((t: any) => Number(t.net_pnl || 0) <= 0).reduce((s: number, t: any) => s + Number(t.net_pnl || 0), 0));
+    }
+  } else if (losses === 0 && net > 0) {
+    grossWinCalc = net;
+    grossLossCalc = 0;
+  }
   return {
     symbols: Number(report.stats.symbols || 0),
+    days: Number(report.stats.days || 0),
     trades: Number(report.stats.trades || 0),
-    net_pnl: Number(report.stats.net_pnl || 0),
-    max_drawdown_pct: Number(report.stats.max_drawdown_pct || 0),
-    win_rate: Number(report.stats.win_rate || 0),
+    net_pnl: r2(net),
+    gross_win: r2(grossWinCalc),
+    gross_loss: r2(grossLossCalc),
+    fees: r2(fees),
+    profit_factor: pfFromStats == null ? (grossLossCalc > 0 ? r2(grossWinCalc / grossLossCalc) : grossWinCalc > 0 ? 99 : 0) : r2(pfFromStats),
+    max_drawdown_pct: r2(Number(report.stats.max_drawdown_pct || 0)),
+    win_rate: r2(Number(report.stats.win_rate || 0)),
+    max_losing_streak: maxStreak,
+  };
+}
+
+function combineGateStats(parts: GateReportStats[]): GateReportStats {
+  const gw = parts.reduce((s, p) => s + p.gross_win, 0);
+  const gl = parts.reduce((s, p) => s + p.gross_loss, 0);
+  return {
+    symbols: Math.max(0, ...parts.map((p) => p.symbols)),
+    days: parts.reduce((s, p) => s + p.days, 0),
+    trades: parts.reduce((s, p) => s + p.trades, 0),
+    net_pnl: r2(parts.reduce((s, p) => s + p.net_pnl, 0)),
+    gross_win: r2(gw),
+    gross_loss: r2(gl),
+    fees: r2(parts.reduce((s, p) => s + p.fees, 0)),
+    profit_factor: gl > 0 ? r2(gw / gl) : gw > 0 ? 99 : 0,
+    max_drawdown_pct: r2(Math.max(0, ...parts.map((p) => p.max_drawdown_pct))),
+    win_rate: 0,
+    max_losing_streak: Math.max(0, ...parts.map((p) => p.max_losing_streak)),
   };
 }
 
 function gateStatsText(s: GateReportStats): string {
-  return `net ${s.net_pnl.toFixed(2)} USDT, сделок ${s.trades}, просадка ${s.max_drawdown_pct.toFixed(1)}%`;
+  return (
+    `net ${s.net_pnl.toFixed(2)}, сделок ${s.trades}, PF ${s.profit_factor.toFixed(2)}, ` +
+    `DD ${s.max_drawdown_pct.toFixed(1)}%, серия ${s.max_losing_streak}, комиссии ${s.fees.toFixed(2)}`
+  );
 }
 
 async function readGateHistory(env: Env, symbol: string): Promise<Candle[] | null> {
@@ -411,7 +598,8 @@ async function loadGateHistory(env: Env, symbol: string, allowFetch: boolean): P
   if (cached) return cached;
   if (!allowFetch || subrequestBudgetLeft() < 6) return null;
   for (const venue of ["bybit", "okx"]) {
-    if (subrequestBudgetLeft() < 4) return null;
+    const need = venue === "bybit" ? 4 : 9;
+    if (subrequestBudgetLeft() < need) return null;
     try {
       const candles = await fetchCandleHistory(venue, symbol, "1h", GATE_CACHE_BARS, venue === "bybit" ? 3 : 8);
       if (candles.length >= 300) {
@@ -435,11 +623,65 @@ async function loadGateHistory(env: Env, symbol: string, allowFetch: boolean): P
 function gateCandidates(botSymbols: string | null, recentSymbols: string[]): string[] {
   const own = parseJson<string[]>(botSymbols, []);
   const ordered: string[] = [];
-  for (const symbol of [...recentSymbols, ...(Array.isArray(own) ? own : [])]) {
+  for (const symbol of [...(Array.isArray(own) ? own : []), ...recentSymbols]) {
     const s = String(symbol || "").trim();
-    if (s && !ordered.includes(s)) ordered.push(s);
+    if (s && !ordered.includes(s) && s !== "BTC/USDT") ordered.push(s);
   }
   return ordered;
+}
+
+function splitGatePeriods(
+  picked: Array<{ symbol: string; candles: Candle[] }>,
+  btc: Candle[],
+): {
+  aCoins: Array<{ symbol: string; candles: Candle[] }>;
+  bCoins: Array<{ symbol: string; candles: Candle[] }>;
+  aBtc: Candle[];
+  bBtc: Candle[];
+} | null {
+  const btcSorted = btc.slice().sort((a, b) => a.ts - b.ts);
+  if (btcSorted.length < GATE_WARMUP * 2 + 240) return null;
+  const splitTs = btcSorted[Math.floor(btcSorted.length / 2)].ts;
+  const warmMs = GATE_WARMUP * 60 * 60_000;
+  const aCoins: Array<{ symbol: string; candles: Candle[] }> = [];
+  const bCoins: Array<{ symbol: string; candles: Candle[] }> = [];
+  for (const part of picked) {
+    const sorted = part.candles.slice().sort((a, b) => a.ts - b.ts);
+    const a = sorted.filter((c) => c.ts < splitTs);
+    const idx = sorted.findIndex((c) => c.ts >= splitTs);
+    const startB = Math.max(0, (idx < 0 ? sorted.length : idx) - GATE_WARMUP);
+    const b = sorted.slice(startB);
+    if (a.length > GATE_WARMUP + 240) aCoins.push({ symbol: part.symbol, candles: a });
+    if (b.length > GATE_WARMUP + 240) bCoins.push({ symbol: part.symbol, candles: b });
+  }
+  const aBtc = btcSorted.filter((c) => c.ts < splitTs);
+  const bBtc = btcSorted.filter((c) => c.ts >= splitTs - warmMs);
+  if (aCoins.length < 2 || bCoins.length < 2) return null;
+  return { aCoins, bCoins, aBtc, bBtc };
+}
+
+function gateMinTrades(symbols: number, days: number): number {
+  // The acceptance bar is 30 trades on 9 coins over ~185 days. Scale it by
+  // the actual pool and window so a cold 3-coin/45-day run is not held to a
+  // trade count its window can never produce, while a 9-coin run still
+  // demands a statistically meaningful sample.
+  const scaled = 30 * (symbols / 9) * (days / 185);
+  return Math.max(3, Math.round(scaled));
+}
+
+function periodFailures(base: GateReportStats, candidate: GateReportStats, minTrades: number): string[] {
+  const out: string[] = [];
+  if (candidate.trades < minTrades) out.push(`сделок ${candidate.trades} < ${minTrades}`);
+  if (candidate.net_pnl <= 0) out.push(`net ${candidate.net_pnl.toFixed(2)} ≤ 0`);
+  if (candidate.profit_factor < GATE_MIN_PF) out.push(`PF ${candidate.profit_factor.toFixed(2)} < ${GATE_MIN_PF}`);
+  if (candidate.profit_factor + 0.05 < base.profit_factor) out.push(`PF ниже базы ${base.profit_factor.toFixed(2)}`);
+  if (candidate.max_drawdown_pct > base.max_drawdown_pct + GATE_MAX_DD_EXTRA) {
+    out.push(`DD ${candidate.max_drawdown_pct.toFixed(1)}% > базы ${base.max_drawdown_pct.toFixed(1)}% + ${GATE_MAX_DD_EXTRA}`);
+  }
+  if (candidate.max_losing_streak > Math.max(base.max_losing_streak + 1, 4)) {
+    out.push(`серия убытков ${candidate.max_losing_streak} > базы ${base.max_losing_streak}`);
+  }
+  return out;
 }
 
 export async function runBacktestGate(
@@ -454,75 +696,151 @@ export async function runBacktestGate(
   const candidates = gateCandidates(args.botSymbols, args.recentSymbols);
   const maxBars = GATE_DAYS * 24 + GATE_WARMUP;
   const picked: Array<{ symbol: string; candles: Candle[] }> = [];
-  const tried = new Set<string>();
+  const seen = new Set<string>();
   // Prefer symbols that already have fresh cached history: no network cost.
   for (const symbol of candidates) {
     if (picked.length >= GATE_SYMBOLS) break;
-    tried.add(symbol);
     const candles = await readGateHistory(env, symbol);
-    if (candles) picked.push({ symbol, candles: candles.slice(-maxBars) });
+    if (candles) {
+      picked.push({ symbol, candles: candles.slice(-maxBars) });
+      seen.add(symbol);
+    }
   }
-  const pickedSymbols = new Set(picked.map((p) => p.symbol));
-  // Fill the remaining slots from the venue only when budget allows.
+  // Fill remaining slots from the venue, capped per run so the pool grows
+  // over reviews instead of exhausting the invocation's request budget.
+  let fetched = 0;
   if (picked.length < GATE_SYMBOLS) {
     for (const symbol of candidates) {
-      if (picked.length >= GATE_SYMBOLS) break;
-      if (pickedSymbols.has(symbol)) continue;
+      if (picked.length >= GATE_SYMBOLS || fetched >= GATE_FETCH_SYMBOLS) break;
+      if (seen.has(symbol)) continue;
+      if (subrequestBudgetLeft() < 6) break;
       const candles = await loadGateHistory(env, symbol, true);
       if (candles) {
         picked.push({ symbol, candles: candles.slice(-maxBars) });
-        pickedSymbols.add(symbol);
+        seen.add(symbol);
+        fetched += 1;
       }
     }
   }
-  if (picked.length < 2) {
+  if (picked.length < GATE_MIN_SYMBOLS) {
     return {
       evaluated: false,
       passed: false,
       reason: `недостаточно истории для бэктеста (монет ${picked.length} из ${GATE_SYMBOLS})`,
       symbols: picked.map((p) => p.symbol),
+      thresholds: { min_pf: GATE_MIN_PF, symbols_target: GATE_SYMBOLS, days: GATE_DAYS, stress_fee_pct: GATE_STRESS_FEE_PCT, stress_slippage_pct: GATE_STRESS_SLIPPAGE_PCT },
     };
   }
-  const btcRaw = await loadGateHistory(env, "BTC/USDT", true);
+  let btcRaw = await readGateHistory(env, "BTC/USDT");
+  if (!btcRaw) btcRaw = await loadGateHistory(env, "BTC/USDT", true);
   if (!btcRaw) {
     return {
       evaluated: false,
       passed: false,
       reason: "нет истории BTC/USDT для бэктеста",
       symbols: picked.map((p) => p.symbol),
+      thresholds: { min_pf: GATE_MIN_PF, symbols_target: GATE_SYMBOLS, days: GATE_DAYS, stress_fee_pct: GATE_STRESS_FEE_PCT, stress_slippage_pct: GATE_STRESS_SLIPPAGE_PCT },
     };
   }
-  const btcCandles = btcRaw.slice(-maxBars);
-  const options = { startBalance: 1000, use4h: true, btcCandles, env };
-  let baseline: GateReportStats;
-  let candidate: GateReportStats;
+  const split = splitGatePeriods(picked, btcRaw.slice(-maxBars));
+  if (!split) {
+    return {
+      evaluated: false,
+      passed: false,
+      reason: "недостаточно общей истории для двух периодов A/B",
+      symbols: picked.map((p) => p.symbol),
+      thresholds: { min_pf: GATE_MIN_PF, symbols_target: GATE_SYMBOLS, days: GATE_DAYS, stress_fee_pct: GATE_STRESS_FEE_PCT, stress_slippage_pct: GATE_STRESS_SLIPPAGE_PCT },
+    };
+  }
+  const baseOptions = {
+    startBalance: 1000,
+    use4h: true,
+    env,
+    feePct: BACKTEST_FEE_PCT,
+    slippagePct: BACKTEST_SLIPPAGE_PCT,
+  };
+  const stressOptions = {
+    startBalance: 1000,
+    use4h: true,
+    env,
+    feePct: GATE_STRESS_FEE_PCT,
+    slippagePct: GATE_STRESS_SLIPPAGE_PCT,
+  };
+  let baseA: GateReportStats;
+  let candA: GateReportStats;
+  let baseB: GateReportStats;
+  let candB: GateReportStats;
+  let stressA: GateReportStats;
+  let stressB: GateReportStats;
   try {
-    const baseReport = await backtestPortfolio(picked, args.sourceParams, options);
-    baseline = gateStats(baseReport);
-    const candidateReport = await backtestPortfolio(picked, args.candidateParams, options);
-    candidate = gateStats(candidateReport);
+    const [baseAReport, candAReport, baseBReport, candBReport, stressAReport, stressBReport] = await Promise.all([
+      backtestPortfolio(split.aCoins, args.sourceParams, { ...baseOptions, btcCandles: split.aBtc }),
+      backtestPortfolio(split.aCoins, args.candidateParams, { ...baseOptions, btcCandles: split.aBtc }),
+      backtestPortfolio(split.bCoins, args.sourceParams, { ...baseOptions, btcCandles: split.bBtc }),
+      backtestPortfolio(split.bCoins, args.candidateParams, { ...baseOptions, btcCandles: split.bBtc }),
+      backtestPortfolio(split.aCoins, args.candidateParams, { ...stressOptions, btcCandles: split.aBtc }),
+      backtestPortfolio(split.bCoins, args.candidateParams, { ...stressOptions, btcCandles: split.bBtc }),
+    ]);
+    baseA = gateStats(baseAReport);
+    candA = gateStats(candAReport);
+    baseB = gateStats(baseBReport);
+    candB = gateStats(candBReport);
+    stressA = gateStats(stressAReport);
+    stressB = gateStats(stressBReport);
   } catch (cause) {
     return {
       evaluated: false,
       passed: false,
       reason: `ошибка бэктеста: ${cause instanceof Error ? cause.message : String(cause)}`.slice(0, 300),
       symbols: picked.map((p) => p.symbol),
+      thresholds: { min_pf: GATE_MIN_PF, symbols_target: GATE_SYMBOLS, days: GATE_DAYS, stress_fee_pct: GATE_STRESS_FEE_PCT, stress_slippage_pct: GATE_STRESS_SLIPPAGE_PCT },
     };
   }
+  const minTradesA = gateMinTrades(split.aCoins.length, Math.max(1, candA.days));
+  const minTradesB = gateMinTrades(split.bCoins.length, Math.max(1, candB.days));
+  const failA = periodFailures(baseA, candA, minTradesA);
+  const failB = periodFailures(baseB, candB, minTradesB);
+  const combinedBase = combineGateStats([baseA, baseB]);
+  const combinedCand = combineGateStats([candA, candB]);
+  const combinedStress = combineGateStats([stressA, stressB]);
+  if (!(combinedCand.net_pnl > combinedBase.net_pnl)) {
+    failA.push(`итог A+B ${combinedCand.net_pnl.toFixed(2)} ≤ базы ${combinedBase.net_pnl.toFixed(2)}`);
+  }
+  if (combinedCand.profit_factor + 0.05 < combinedBase.profit_factor) {
+    failA.push(`PF A+B ${combinedCand.profit_factor.toFixed(2)} ниже базы ${combinedBase.profit_factor.toFixed(2)}`);
+  }
+  if (!(combinedStress.net_pnl > 0 && combinedStress.profit_factor >= 1.0)) {
+    failA.push(`стресс комиссий: net ${combinedStress.net_pnl.toFixed(2)}, PF ${combinedStress.profit_factor.toFixed(2)}`);
+  }
+  const failures = [...failA.map((x) => `A: ${x}`), ...failB.map((x) => `B: ${x}`)];
+  const passed = failures.length === 0;
   const symbolsText = picked.map((p) => p.symbol.replace("/USDT", "")).join(", ");
-  const improvement = candidate.net_pnl - baseline.net_pnl;
-  const drawdownOk = candidate.max_drawdown_pct <= baseline.max_drawdown_pct + 2;
-  const passed = candidate.trades > 0 && improvement > 0.01 && drawdownOk;
   const reason =
-    `${GATE_DAYS} дн., ${picked.length} монеты (${symbolsText}): ` +
-    `база ${gateStatsText(baseline)} → улучшенная ${gateStatsText(candidate)}` +
-    (passed ? "" : candidate.trades === 0 ? " · нет сделок в улучшенной версии" : !drawdownOk ? " · просадка выросла" : " · прироста прибыли нет");
-  return { evaluated: true, passed, reason, symbols: picked.map((p) => p.symbol), baseline, candidate };
+    `${GATE_DAYS} дн. (A/B), монет ${picked.length}/${GATE_SYMBOLS} (${symbolsText}; A ${split.aCoins.length}, B ${split.bCoins.length}); ` +
+    `A: база [${gateStatsText(baseA)}] → улучш. [${gateStatsText(candA)}]; ` +
+    `B: база [${gateStatsText(baseB)}] → улучш. [${gateStatsText(candB)}]; ` +
+    `стресс комиссий: net ${combinedStress.net_pnl.toFixed(2)}, PF ${combinedStress.profit_factor.toFixed(2)}` +
+    (passed ? " · пройден" : ` · отклонён: ${failures.join("; ")}`);
+  return {
+    evaluated: true,
+    passed,
+    reason: reason.slice(0, 4000),
+    symbols: picked.map((p) => p.symbol),
+    periods: { A: { before: baseA, candidate: candA }, B: { before: baseB, candidate: candB } },
+    stress: { candidate: combinedStress },
+    thresholds: { min_pf: GATE_MIN_PF, symbols_target: GATE_SYMBOLS, days: GATE_DAYS, stress_fee_pct: GATE_STRESS_FEE_PCT, stress_slippage_pct: GATE_STRESS_SLIPPAGE_PCT },
+    baseline: combinedBase,
+    candidate: combinedCand,
+  };
 }
 
 /**
- * Check every running bot and run the automatic review where due.
- * Called after the scheduled market cycle (and from the admin API).
+ * Check every pilot bot and run the automatic review where due.
+ * Called from the dedicated learning cron tick (and from the admin API).
+ *
+ * Only bots explicitly listed in the `learning_pilot_bots` setting are ever
+ * touched: the production bots stay on their current strategies until the
+ * pilot has proven the loop end-to-end.
  */
 export async function runAutoImprovements(
   env: Env,
@@ -532,16 +850,26 @@ export async function runAutoImprovements(
     checked: 0,
     created: [],
     applied: [],
+    gate_rejected_items: [],
     no_changes: 0,
     failed: 0,
     skipped: 0,
+    skipped_pilot: 0,
     skipped_budget: 0,
     gate_rejected: 0,
+    evaluated: [],
+    progress: [],
   };
 
   // Judge earlier automatic switches first: it needs no network and should
   // archive/roll back even when no new review is due.
-  await evaluateAutoSwitches(env);
+  const evaluation = await evaluateAutoSwitches(env);
+  summary.evaluated = evaluation.evaluated;
+  summary.progress = evaluation.progress;
+
+  // Fail safe: without an explicit pilot list no bot is modified automatically.
+  const pilotIds = await pilotBotIds(env);
+  if (!pilotIds.size) return summary;
 
   const bots = options.botId
     ? await env.DB.prepare(
@@ -556,6 +884,10 @@ export async function runAutoImprovements(
   const now = Date.now();
   for (const bot of bots.results || []) {
     summary.checked += 1;
+    if (!pilotIds.has(Number(bot.id))) {
+      summary.skipped_pilot += 1;
+      continue;
+    }
 
     // Max once per 24h per bot, even after a failed attempt.
     const lastAttempt = await env.DB.prepare(
@@ -568,14 +900,32 @@ export async function runAutoImprovements(
       continue;
     }
 
-    // Trades closed after the bot's last review (manual or automatic) are the
-    // only ones that can trigger a new improvement.
-    const lastReview = await env.DB.prepare(
-      "SELECT MAX(created_at) AS t FROM bot_analyses WHERE bot_id = ?",
+    // An unevaluated trial blocks another improvement on the same bot lineage.
+    const trial = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM bot_strategy_switches
+        WHERE source = 'auto_improvement' AND evaluated_at IS NULL AND reverted_at IS NULL
+          AND (bot_id = ? OR from_bot_id = ? OR to_bot_id = ?)`,
     )
-      .bind(bot.id)
+      .bind(bot.id, bot.id, bot.id)
+      .first<{ n: number }>();
+    if (Number(trial?.n || 0) > 0) {
+      summary.skipped += 1;
+      continue;
+    }
+
+    // Trades closed after the bot's last automatic attempt or the switch that
+    // put it on its current strategy are the only ones that can trigger a new
+    // improvement. A manual analysis does NOT reset this counter.
+    const baseline = await env.DB.prepare(
+      `SELECT MAX(t) AS t FROM (
+         SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ?
+         UNION ALL
+         SELECT MAX(created_at) AS t FROM bot_strategy_switches WHERE to_bot_id = ? AND source = 'auto_improvement'
+       )`,
+    )
+      .bind(bot.id, bot.id)
       .first<{ t: string | null }>();
-    const since = lastReview?.t ?? null;
+    const since = baseline?.t ?? null;
     const sells = await env.DB.prepare(
       `SELECT s.id, COALESCE(s.net_pnl, s.pnl, 0) AS net
          FROM trades s
@@ -594,9 +944,9 @@ export async function runAutoImprovements(
       continue;
     }
 
-    // A review uses up to 5 trade contexts (mostly cached candles) + one Groq
-    // call; keep enough of the 50-subrequest budget for the Telegram card.
-    if (subrequestBudgetLeft() < 8) {
+    // A review uses up to 5 trade contexts + Groq + the A/B backtest gate;
+    // the dedicated learning tick starts with the full 50-request budget.
+    if (subrequestBudgetLeft() < 12) {
       summary.skipped_budget += 1;
       continue;
     }
@@ -612,16 +962,27 @@ export async function runAutoImprovements(
       summary.failed += 1;
       continue;
     }
+    await logLearning(env, {
+      bot_id: bot.id,
+      strategy_id: bot.strategy_id,
+      improvement_id: improvementId,
+      kind: "trigger",
+      title: `Запущен авторазбор бота «${bot.name}»`,
+      summary: `Закрыто ${closedSince}, убыточных ${lossesSince}${since ? ` с ${since} UTC` : ""}`,
+      details: { closed_since: closedSince, losses_since: lossesSince, since, trade_ids: recent.slice(0, 20).map((t) => t.id) },
+    });
 
     try {
       const result = await analyzeBot(env, bot, {
-        limit: 5,
+        limit: DEFAULT_REVIEW_TRADES,
         since,
         resultOwner: { strategyId: null, botId: bot.id },
       });
       const analysisId = result.analysis?.id ?? null;
       const proposedChanges = result.suggestion?.changes ?? [];
-      const validation = validateAutoChanges(proposedChanges, result.facts || []);
+      const validation = validateAutoChanges(proposedChanges, result.facts || [], {
+        closedTrades: Number(result.stats?.closed || closedSince || 0),
+      });
       const changes = validation.accepted;
       const rejectedNote = validation.rejected.length
         ? `Отклонено проверкой фактов: ${validation.rejected
@@ -629,10 +990,93 @@ export async function runAutoImprovements(
             .join("; ")}`.slice(0, 500)
         : null;
 
-      if (!changes.length) {
-        const note = rejectedNote
-          ? `ИИ предложил изменения, но все отклонены: ${rejectedNote}`
-          : "ИИ не предложил изменений числовых параметров";
+      const lessonCandidates: LessonCandidate[] = (result.lessons || []).map((lesson) => ({
+        id: Number(lesson.id),
+        text: lesson.text,
+        evidence: lesson.evidence,
+      }));
+      const lessonValidation = validateAutoLessons(
+        lessonCandidates,
+        (result.trades_used || []).map((trade) => trade.id),
+        3,
+      );
+      const acceptedLessons = lessonValidation.accepted;
+      const rejectedLessonsNote = lessonValidation.rejected.length
+        ? lessonValidation.rejected
+            .map((item) => `урок #${item.lesson.id}: ${item.reason}`)
+            .join("; ")
+            .slice(0, 500)
+        : null;
+
+      await logLearning(env, {
+        bot_id: bot.id,
+        strategy_id: bot.strategy_id,
+        improvement_id: improvementId,
+        kind: "analysis",
+        title: `ИИ разобрал бота «${bot.name}»`,
+        summary: result.analysis?.summary ?? null,
+        details: {
+          analysis_id: analysisId,
+          closed_since: closedSince,
+          losses_since: lossesSince,
+          trades_used: result.trades_used,
+          proposed_changes: proposedChanges,
+          accepted_changes: changes,
+          rejected_changes: validation.rejected,
+          lessons_proposed: lessonCandidates,
+          lessons_accepted: acceptedLessons.map((l) => l.id),
+          lessons_rejected: lessonValidation.rejected.map((item) => ({ id: item.lesson.id, reason: item.reason })),
+          patterns: result.analysis?.patterns ?? [],
+        },
+      });
+      for (const lesson of acceptedLessons) {
+        await logLearning(env, {
+          bot_id: bot.id,
+          strategy_id: bot.strategy_id,
+          improvement_id: improvementId,
+          kind: "lesson_accepted",
+          title: `Урок принят детерминированной проверкой: ${lesson.text.slice(0, 120)}`,
+          summary: `Ссылка на разобранные сделки: ${(lesson.evidence?.trade_ids || []).join(", ")}`,
+          details: lesson,
+        });
+      }
+      for (const rejected of lessonValidation.rejected) {
+        await logLearning(env, {
+          bot_id: bot.id,
+          strategy_id: bot.strategy_id,
+          improvement_id: improvementId,
+          kind: "lesson_rejected",
+          title: `Урок отклонён: ${rejected.lesson.text.slice(0, 120)}`,
+          summary: rejected.reason,
+          details: rejected.lesson,
+        });
+      }
+
+      const disableAnalysisLessons = async (reasonText: string) => {
+        if (!analysisId) return;
+        await env.DB.prepare(
+          `UPDATE strategy_lessons
+              SET status = 'disabled', impact_note = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE bot_id = ? AND strategy_id IS NULL AND analysis_id = ?`,
+        )
+          .bind(reasonText.slice(0, 300), bot.id, analysisId)
+          .run();
+      };
+
+      if (!changes.length && !acceptedLessons.length) {
+        const note = [
+          rejectedNote
+            ? `ИИ предложил изменения, но все отклонены: ${rejectedNote}`
+            : "ИИ не предложил изменений числовых параметров",
+          rejectedLessonsNote ? `Уроки отклонены: ${rejectedLessonsNote}` : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+          .slice(0, 1000);
+        await disableAnalysisLessons(note);
+        if (result.suggestion) {
+          await setSuggestionStatus(env, result.suggestion.id, "rejected");
+        }
         await env.DB.prepare(
           `UPDATE strategy_improvements
               SET status = 'no_changes', analysis_id = ?, summary = ?, changes = ?, note = ?
@@ -642,11 +1086,20 @@ export async function runAutoImprovements(
             analysisId,
             result.analysis?.summary ?? null,
             JSON.stringify([]),
-            note.slice(0, 1000),
+            note,
             improvementId,
           )
           .run();
         summary.no_changes += 1;
+        await logLearning(env, {
+          bot_id: bot.id,
+          strategy_id: bot.strategy_id,
+          improvement_id: improvementId,
+          kind: "no_changes",
+          title: `Изменений нет (${bot.name})`,
+          summary: note,
+          details: { validation, lesson_validation: lessonValidation },
+        });
         await logEvent(
           env,
           "info",
@@ -663,21 +1116,31 @@ export async function runAutoImprovements(
       const sourceParams = mergeConfig(source.params);
       const cloneParams = applyChanges(sourceParams, changes);
 
-      // Backtest gate: never apply a blind parameter change. The replay runs
-      // on the bot's own symbols with the shared history cache; if history is
-      // unavailable the proposal stays waiting for a manual decision instead
-      // of being auto-applied.
-      const gate = await runBacktestGate(env, {
-        botSymbols: bot.symbols,
-        recentSymbols: (result.trades_used || []).map((t) => t.symbol),
-        sourceParams,
-        candidateParams: cloneParams,
-      });
+      // Backtest gate for numeric changes: A/B periods, PF/drawdown/fees streak
+      // and a cost stress test. A lessons-only proposal has no numeric delta to
+      // replay and is carried by the deterministic lesson validation + trial.
+      let gate: BacktestGateResult;
+      if (changes.length > 0) {
+        gate = await runBacktestGate(env, {
+          botSymbols: bot.symbols,
+          recentSymbols: (result.trades_used || []).map((t) => t.symbol),
+          sourceParams,
+          candidateParams: cloneParams,
+        });
+      } else {
+        gate = {
+          evaluated: false,
+          passed: true,
+          lessons_only: true,
+          reason: "числовые параметры не менялись — только уроки ИИ",
+          symbols: [],
+        };
+      }
       if (gate.evaluated && !gate.passed) {
         const gateNote = `Бэктест-гейт отклонил изменения: ${gate.reason}`.slice(0, 1000);
         await env.DB.prepare(
           `UPDATE strategy_improvements
-              SET status = 'rejected', analysis_id = ?, summary = ?, changes = ?, note = ?
+              SET status = 'rejected', analysis_id = ?, summary = ?, changes = ?, note = ?, gate = ?
             WHERE id = ? AND status = 'running'`,
         )
           .bind(
@@ -685,28 +1148,32 @@ export async function runAutoImprovements(
             result.analysis?.summary ?? null,
             JSON.stringify(changes),
             gateNote,
+            JSON.stringify(gate),
             improvementId,
           )
           .run();
         if (result.suggestion) {
           await setSuggestionStatus(env, result.suggestion.id, "rejected");
         }
-        if (analysisId) {
-          await env.DB.prepare(
-            `UPDATE strategy_lessons
-                SET status = 'disabled', updated_at = CURRENT_TIMESTAMP
-              WHERE bot_id = ? AND strategy_id IS NULL AND analysis_id = ? AND status = 'proposed'`,
-          )
-            .bind(bot.id, analysisId)
-            .run();
-        }
+        await disableAnalysisLessons(gateNote);
         summary.gate_rejected += 1;
+        await logLearning(env, {
+          bot_id: bot.id,
+          strategy_id: bot.strategy_id,
+          improvement_id: improvementId,
+          kind: "gate_rejected",
+          title: `Бэктест-гейт отклонил изменение (${bot.name})`,
+          summary: gate.reason,
+          details: { gate, changes, rejected_lessons: lessonValidation.rejected },
+        });
         await logEvent(
           env,
           "info",
           `Автоулучшение бота «${bot.name}» отклонено бэктестом: ${gate.reason}`.slice(0, 500),
           bot.id,
         );
+        const rejectedView = await getImprovement(env, improvementId);
+        if (rejectedView) summary.gate_rejected_items.push(rejectedView);
         continue;
       }
 
@@ -726,7 +1193,9 @@ export async function runAutoImprovements(
         cloneName = improvementCloneName(String(source.name), nextNumber);
       }
 
-      const changeSummary = describeChanges(changes, 6);
+      const changeSummary = changes.length
+        ? describeChanges(changes, 6)
+        : `уроки ИИ (${acceptedLessons.length})`;
       const description = `Автоулучшение «${source.name}»: ${result.analysis?.summary || changeSummary}`.slice(0, 500);
       const clone = await env.DB.prepare(
         "INSERT INTO strategies (name, kind, description, params) VALUES (?, ?, ?, ?) RETURNING *",
@@ -747,15 +1216,21 @@ export async function runAutoImprovements(
 
       const improvementNote = [
         `Закрыто с прошлого разбора: ${closedSince}, убыточных: ${lossesSince}`,
-        gate.evaluated ? `Бэктест-гейт: ${gate.reason}` : `Бэктест-гейт не выполнен: ${gate.reason}`,
+        gate.lessons_only
+          ? `Только уроки: ${gate.reason}`
+          : gate.evaluated
+            ? `Бэктест-гейт: ${gate.reason}`
+            : `Бэктест-гейт не выполнен: ${gate.reason}`,
         rejectedNote,
+        rejectedLessonsNote ? `Уроки отклонены: ${rejectedLessonsNote}` : null,
       ]
         .filter(Boolean)
         .join(" · ")
         .slice(0, 1000);
       await env.DB.prepare(
         `UPDATE strategy_improvements
-            SET clone_strategy_id = ?, analysis_id = ?, status = 'proposed', summary = ?, changes = ?, note = ?
+            SET clone_strategy_id = ?, analysis_id = ?, status = 'proposed', summary = ?, changes = ?,
+                note = ?, gate = ?, lesson_ids = ?
           WHERE id = ?`,
       )
         .bind(
@@ -764,6 +1239,8 @@ export async function runAutoImprovements(
           result.analysis?.summary ?? null,
           JSON.stringify(changes),
           improvementNote,
+          JSON.stringify(gate),
+          JSON.stringify(acceptedLessons.map((lesson) => lesson.id)),
           improvementId,
         )
         .run();
@@ -773,7 +1250,9 @@ export async function runAutoImprovements(
       if (result.suggestion) {
         await setSuggestionStatus(env, result.suggestion.id, "superseded");
       }
-      // Proposed lessons from this analysis belong to the improved clone.
+      // Lessons from this analysis move to the clone: validated ones become
+      // active (the entry filter sees them), rejected ones are disabled with
+      // the deterministic reason recorded in impact_note.
       if (analysisId) {
         await env.DB.prepare(
           `UPDATE strategy_lessons
@@ -790,6 +1269,26 @@ export async function runAutoImprovements(
           .bind(cloneId, bot.id)
           .run();
       }
+      for (const lesson of acceptedLessons) {
+        await env.DB.prepare(
+          `UPDATE strategy_lessons
+              SET strategy_id = ?, bot_id = NULL, status = 'active',
+                  activated_at = COALESCE(activated_at, CURRENT_TIMESTAMP),
+                  impact_note = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?`,
+        )
+          .bind(cloneId, `Активирован на клоне #${cloneId} (автоулучшение #${improvementId})`, lesson.id)
+          .run();
+      }
+      for (const rejected of lessonValidation.rejected) {
+        await env.DB.prepare(
+          `UPDATE strategy_lessons
+              SET strategy_id = ?, bot_id = NULL, status = 'disabled', impact_note = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?`,
+        )
+          .bind(cloneId, rejected.reason.slice(0, 300), rejected.lesson.id)
+          .run();
+      }
       // Only one actionable proposal per bot.
       await env.DB.prepare(
         `UPDATE strategy_improvements
@@ -799,18 +1298,29 @@ export async function runAutoImprovements(
         .bind(bot.id, improvementId)
         .run();
 
+      const shouldApply = changes.length > 0 ? gate.evaluated && gate.passed : true;
+      await logLearning(env, {
+        bot_id: bot.id,
+        strategy_id: bot.strategy_id,
+        improvement_id: improvementId,
+        kind: "gate",
+        title: `Бэктест-гейт: ${gate.lessons_only ? "только уроки" : gate.evaluated ? (gate.passed ? "пройден" : "отклонён") : "не выполнен"} (${bot.name})`,
+        summary: gate.reason,
+        details: { gate, clone_strategy_id: cloneId, clone_name: cloneName, should_apply: shouldApply, lesson_ids: acceptedLessons.map((l) => l.id) },
+      });
       await logEvent(
         env,
         "info",
         `Автоулучшение бота «${bot.name}»: создана копия «${cloneName}» (${changeSummary})` +
-          (gate.evaluated ? `; бэктест лучше: ${gate.reason}` : `; бэктест не выполнен, ждёт решения`),
+          (gate.lessons_only
+            ? "; только уроки"
+            : gate.evaluated
+              ? `; бэктест лучше: ${gate.reason}`
+              : "; бэктест не выполнен, ждёт решения"),
         bot.id,
       );
 
-      // Apply automatically only when the backtest gate proved the change is
-      // better. Open positions keep their exit_config snapshot; the old bot
-      // is stopped with the old strategy and the improved bot starts.
-      if (gate.evaluated && gate.passed) {
+      if (shouldApply) {
         try {
           const applied = await applyImprovementSwitch(env, improvementId);
           summary.created.push(applied.improvement);
@@ -823,6 +1333,15 @@ export async function runAutoImprovements(
             `Автоулучшение бота «${bot.name}»: копия создана, но автопереключение не удалось: ${message}`.slice(0, 500),
             bot.id,
           );
+          await logLearning(env, {
+            bot_id: bot.id,
+            strategy_id: bot.strategy_id,
+            improvement_id: improvementId,
+            kind: "failed",
+            title: `Автопереключение не удалось (${bot.name})`,
+            summary: message,
+            details: { clone_strategy_id: cloneId },
+          });
           const view = await getImprovement(env, improvementId);
           if (view) summary.created.push(view);
         }
@@ -841,6 +1360,15 @@ export async function runAutoImprovements(
         .bind(message.slice(0, 300), improvementId)
         .run();
       summary.failed += 1;
+      await logLearning(env, {
+        bot_id: bot.id,
+        strategy_id: bot.strategy_id,
+        improvement_id: improvementId,
+        kind: "failed",
+        title: `Автоулучшение не удалось (${bot.name})`,
+        summary: message,
+        details: { error: raw.slice(0, 1000) },
+      });
       await logEvent(
         env,
         "warning",
@@ -852,43 +1380,6 @@ export async function runAutoImprovements(
   return summary;
 }
 
-interface ClosedTradeStats {
-  count: number;
-  total: number;
-  avg: number;
-}
-
-async function closedTradeStats(
-  env: Env,
-  botId: number,
-  period: { before?: string; after?: string },
-  limit = 100,
-): Promise<ClosedTradeStats> {
-  const clauses = ["s.side = 'sell'", "COALESCE(eb.bot_id, s.bot_id) = ?"];
-  const binds: unknown[] = [botId];
-  if (period.before) {
-    clauses.push("COALESCE(s.closed_at, s.created_at) <= ?");
-    binds.push(period.before);
-  }
-  if (period.after) {
-    clauses.push("COALESCE(s.closed_at, s.created_at) > ?");
-    binds.push(period.after);
-  }
-  const { results } = await env.DB.prepare(
-    `SELECT COALESCE(s.net_pnl, s.pnl, 0) AS net
-       FROM trades s
-       LEFT JOIN trades eb ON eb.id = s.entry_trade_id
-      WHERE ${clauses.join(" AND ")}
-      ORDER BY s.id DESC LIMIT ?`,
-  )
-    .bind(...binds, limit)
-    .all<{ net: number }>();
-  const rows = results || [];
-  const total = rows.reduce((sum, row) => sum + Number(row.net || 0), 0);
-  const count = rows.length;
-  return { count, total, avg: count ? total / count : 0 };
-}
-
 async function archiveStrategy(env: Env, strategyId: number): Promise<void> {
   await env.DB.prepare(
     "UPDATE strategies SET archived_at = COALESCE(archived_at, CURRENT_TIMESTAMP), updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -897,20 +1388,51 @@ async function archiveStrategy(env: Env, strategyId: number): Promise<void> {
     .run();
 }
 
+export interface SwitchEvaluationItem {
+  switch_id: number;
+  improvement_id: number | null;
+  bot_name: string;
+  verdict: "kept" | "rolled_back";
+  reason: string;
+  before: ClosedTradeStats;
+  after: ClosedTradeStats;
+  criteria: TrialCriteria;
+  before_slices?: MarketSlices;
+  after_slices?: MarketSlices;
+  source_strategy_id: number | null;
+  clone_strategy_id: number | null;
+}
+
+export interface SwitchProgressItem {
+  switch_id: number;
+  improvement_id: number | null;
+  bot_name: string;
+  before: ClosedTradeStats;
+  after: ClosedTradeStats;
+  min_trades: number;
+  trial_until: string | null;
+}
+
 /**
- * Evaluate automatic strategy switches once the clone has enough closed trades.
- * Better than the previous strategy -> soft-archive the previous one; worse or
- * not profitable -> automatic rollback and archive the failed clone.
+ * Evaluate automatic strategy switches against pre-declared trial criteria:
+ * after AUTO_EVAL_MIN_TRADES closed trades (or TRIAL_MAX_DAYS timeout, which
+ * is judged as not confirmed) the clone is either confirmed and the previous
+ * strategy archived, or rolled back automatically and the clone archived.
  */
 export async function evaluateAutoSwitches(env: Env): Promise<{
-  evaluated: Array<{ switch_id: number; verdict: "kept" | "rolled_back"; reason: string }>;
+  evaluated: SwitchEvaluationItem[];
+  progress: SwitchProgressItem[];
 }> {
-  const evaluated: Array<{ switch_id: number; verdict: "kept" | "rolled_back"; reason: string }> = [];
+  const evaluated: SwitchEvaluationItem[] = [];
+  const progress: SwitchProgressItem[] = [];
   const { results } = await env.DB.prepare(
-    `SELECT w.id, w.bot_id, w.from_bot_id, w.to_bot_id, w.from_strategy_id, w.to_strategy_id, w.improvement_id, w.created_at,
-            tb.name AS bot_name, tb.strategy_id AS current_strategy_id
+    `SELECT w.id, w.bot_id, w.from_bot_id, w.to_bot_id, w.from_strategy_id, w.to_strategy_id,
+            w.improvement_id, w.created_at,
+            tb.name AS bot_name, tb.strategy_id AS current_strategy_id,
+            i.trial_started_at, i.trial_until, i.status AS improvement_status
        FROM bot_strategy_switches w
        LEFT JOIN bots tb ON tb.id = COALESCE(w.to_bot_id, w.bot_id)
+       LEFT JOIN strategy_improvements i ON i.id = w.improvement_id
       WHERE w.source = 'auto_improvement'
         AND w.reverted_at IS NULL
         AND w.evaluated_at IS NULL
@@ -922,6 +1444,8 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
     const switchId = Number(row.id);
     const activeBotId = Number(row.to_bot_id ?? row.bot_id);
     const sourceBotId = Number(row.from_bot_id ?? row.bot_id);
+    const improvementId = row.improvement_id == null ? null : Number(row.improvement_id);
+    const botName = String(row.bot_name || `#${activeBotId}`);
     if (row.current_strategy_id == null || Number(row.current_strategy_id) !== Number(row.to_strategy_id)) {
       // The bot already moved elsewhere — nothing to judge.
       await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
@@ -929,26 +1453,121 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
         .run();
       continue;
     }
-    const after = await closedTradeStats(env, activeBotId, { after: String(row.created_at) }, 100);
-    if (after.count < AUTO_EVAL_MIN_TRADES) continue;
-    const before = await closedTradeStats(env, sourceBotId, { before: String(row.created_at) }, 100);
-    const improved = after.total > 0 && after.avg > before.avg;
-    const reason =
-      `новая: ${after.count} сделок, net ${after.total.toFixed(2)} USDT (средняя ${after.avg.toFixed(2)}), ` +
-      `прежняя: ${before.count} сделок, net ${before.total.toFixed(2)} USDT (средняя ${before.avg.toFixed(2)})`;
+    const after = await closedTradeStats(env, activeBotId, { after: String(row.created_at) }, 300, 1000);
+    const before = await closedTradeStats(env, sourceBotId, { before: String(row.created_at) }, 300, 1000);
+    const startedMs = dbTimeMs(row.trial_started_at ?? row.created_at);
+    const elapsedDays = startedMs > 0 ? (Date.now() - startedMs) / (24 * 60 * 60_000) : 0;
+    const outcome = evaluateTrialOutcome({
+      before,
+      after,
+      elapsedDays,
+      minTrades: AUTO_EVAL_MIN_TRADES,
+      maxDays: TRIAL_MAX_DAYS,
+    });
 
-    if (improved) {
+    if (!outcome.ready) {
+      // One intermediate status message halfway to the trade threshold.
+      const half = Math.ceil(AUTO_EVAL_MIN_TRADES / 2);
+      if (after.count >= half) {
+        const already = await env.DB.prepare(
+          "SELECT id FROM learning_journal WHERE switch_id = ? AND kind = 'progress' LIMIT 1",
+        )
+          .bind(switchId)
+          .first<{ id: number }>();
+        if (!already) {
+          await logLearning(env, {
+            bot_id: activeBotId,
+            strategy_id: row.to_strategy_id,
+            improvement_id: improvementId,
+            switch_id: switchId,
+            kind: "progress",
+            title: `Промежуточный статус испытания (${botName})`,
+            summary: `Закрыто ${after.count}/${AUTO_EVAL_MIN_TRADES} сделок: net ${after.total.toFixed(2)} USDT, PF ${after.profit_factor.toFixed(2)}`,
+            details: { before, after, elapsed_days: Math.round(elapsedDays * 10) / 10 },
+          });
+          progress.push({
+            switch_id: switchId,
+            improvement_id: improvementId,
+            bot_name: botName,
+            before,
+            after,
+            min_trades: AUTO_EVAL_MIN_TRADES,
+            trial_until: row.trial_until ?? null,
+          });
+        }
+      }
+      continue;
+    }
+
+    const criteria = outcome.criteria;
+    // Deterministic market-condition breakdown for the before/after report
+    // (only computed once the trial is decided; one cheap SQL query per side).
+    const beforeSlices = await closedTradeSlices(env, sourceBotId, { before: String(row.created_at) });
+    const afterSlices = await closedTradeSlices(env, activeBotId, { after: String(row.created_at) });
+    if (outcome.verdict === "kept") {
       await archiveStrategy(env, Number(row.from_strategy_id));
       await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
         .bind(switchId)
         .run();
+      if (improvementId) {
+        await env.DB.prepare(
+          `UPDATE strategy_improvements
+              SET status = 'confirmed', evaluation = ?, resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)
+            WHERE id = ?`,
+        )
+          .bind(
+            JSON.stringify({
+              verdict: "kept",
+              reason: outcome.reason,
+              criteria,
+              before,
+              after,
+              before_slices: compactSlices(beforeSlices),
+              after_slices: compactSlices(afterSlices),
+            }),
+            improvementId,
+          )
+          .run();
+      }
+      await logLearning(env, {
+        bot_id: activeBotId,
+        strategy_id: row.to_strategy_id,
+        improvement_id: improvementId,
+        switch_id: switchId,
+        kind: "confirmed",
+        title: `Автоулучшение подтверждено окончательно (${botName})`,
+        summary: outcome.reason,
+        details: {
+          verdict: "kept",
+          before,
+          after,
+          criteria,
+          before_slices: compactSlices(beforeSlices),
+          after_slices: compactSlices(afterSlices),
+          source_strategy_id: row.from_strategy_id,
+          clone_strategy_id: row.to_strategy_id,
+        },
+      });
       await logEvent(
         env,
         "info",
-        `Автоулучшение бота «${row.bot_name || activeBotId}» подтверждено: ${reason}. Прежняя стратегия #${row.from_strategy_id} скрыта в архив`,
+        `Автоулучшение бота «${botName}» подтверждено: ${outcome.reason}. Прежняя стратегия #${row.from_strategy_id} скрыта в архив`,
         activeBotId,
       );
-      evaluated.push({ switch_id: switchId, verdict: "kept", reason });
+      evaluated.push({
+        switch_id: switchId,
+        improvement_id: improvementId,
+        bot_name: botName,
+        verdict: "kept",
+        reason: outcome.reason,
+        before,
+        after,
+        criteria,
+        before_slices: beforeSlices,
+        after_slices: afterSlices,
+        source_strategy_id: Number(row.from_strategy_id),
+        clone_strategy_id: Number(row.to_strategy_id),
+      });
     } else {
       try {
         await rollbackSwitch(env, switchId);
@@ -956,15 +1575,75 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
         await env.DB.prepare("UPDATE bot_strategy_switches SET evaluated_at = CURRENT_TIMESTAMP WHERE id = ?")
           .bind(switchId)
           .run();
+        if (improvementId) {
+          await env.DB.prepare(
+            `UPDATE strategy_improvements
+                SET status = 'reverted', evaluation = ?, resolved_at = COALESCE(resolved_at, CURRENT_TIMESTAMP)
+              WHERE id = ?`,
+          )
+            .bind(
+              JSON.stringify({
+                verdict: "rolled_back",
+                reason: outcome.reason,
+                criteria,
+                before,
+                after,
+                before_slices: compactSlices(beforeSlices),
+                after_slices: compactSlices(afterSlices),
+              }),
+              improvementId,
+            )
+            .run();
+        }
+        await logLearning(env, {
+          bot_id: activeBotId,
+          strategy_id: row.to_strategy_id,
+          improvement_id: improvementId,
+          switch_id: switchId,
+          kind: "evaluation",
+          title: `Автоулучшение не подтвердилось — выполнен откат (${botName})`,
+          summary: outcome.reason,
+          details: {
+            verdict: "rolled_back",
+            before,
+            after,
+            criteria,
+            before_slices: compactSlices(beforeSlices),
+            after_slices: compactSlices(afterSlices),
+            source_strategy_id: row.from_strategy_id,
+            clone_strategy_id: row.to_strategy_id,
+          },
+        });
         await logEvent(
           env,
           "warning",
-          `Автоулучшение бота «${row.bot_name || activeBotId}» не лучше прежней: ${reason}. Авто-откат на стратегию #${row.from_strategy_id}, копия #${row.to_strategy_id} скрыта в архив`,
+          `Автоулучшение бота «${botName}» не подтвердилось: ${outcome.reason}. Авто-откат на стратегию #${row.from_strategy_id}, копия #${row.to_strategy_id} скрыта в архив`,
           activeBotId,
         );
-        evaluated.push({ switch_id: switchId, verdict: "rolled_back", reason });
+        evaluated.push({
+          switch_id: switchId,
+          improvement_id: improvementId,
+          bot_name: botName,
+          verdict: "rolled_back",
+          reason: outcome.reason,
+          before,
+          after,
+          criteria,
+          before_slices: beforeSlices,
+          after_slices: afterSlices,
+          source_strategy_id: Number(row.from_strategy_id),
+          clone_strategy_id: Number(row.to_strategy_id),
+        });
       } catch (cause) {
         const message = cause instanceof Error ? cause.message : String(cause);
+        await logLearning(env, {
+          bot_id: activeBotId,
+          improvement_id: improvementId,
+          switch_id: switchId,
+          kind: "rollback_failed",
+          title: `Авто-откат не удался (${botName})`,
+          summary: message,
+        });
         await logEvent(
           env,
           "warning",
@@ -974,7 +1653,7 @@ export async function evaluateAutoSwitches(env: Env): Promise<{
       }
     }
   }
-  return { evaluated };
+  return { evaluated, progress };
 }
 
 async function improvementLineageNumber(env: Env, botId: number): Promise<number> {
@@ -1053,9 +1732,13 @@ export async function applyImprovementSwitch(
   // Claim the proposal atomically so a double click / concurrent call cannot
   // create two improved bots.
   const claimed = await env.DB.prepare(
-    "UPDATE strategy_improvements SET status = 'switched', resolved_at = CURRENT_TIMESTAMP WHERE id = ? AND status = 'proposed'",
+    `UPDATE strategy_improvements
+        SET status = 'switched', resolved_at = CURRENT_TIMESTAMP,
+            trial_started_at = COALESCE(trial_started_at, CURRENT_TIMESTAMP),
+            trial_until = COALESCE(trial_until, datetime('now', ?))
+      WHERE id = ? AND status = 'proposed'`,
   )
-    .bind(improvement.id)
+    .bind(`+${TRIAL_MAX_DAYS} days`, improvement.id)
     .run();
   if (Number(claimed.meta?.changes ?? 0) === 0) {
     throw new ImprovementError("Предложение уже обработано", 409);
@@ -1136,7 +1819,7 @@ export async function applyImprovementSwitch(
       await env.DB.prepare("DELETE FROM bots WHERE id = ?").bind(newBotId).run().catch(() => undefined);
     }
     await env.DB.prepare(
-      "UPDATE strategy_improvements SET status = 'proposed', resolved_at = NULL WHERE id = ? AND status = 'switched'",
+      "UPDATE strategy_improvements SET status = 'proposed', resolved_at = NULL, trial_started_at = NULL, trial_until = NULL WHERE id = ? AND status = 'switched'",
     )
       .bind(improvement.id)
       .run()
@@ -1144,12 +1827,33 @@ export async function applyImprovementSwitch(
     throw cause;
   }
 
+  // The improved bot takes over the pilot slot from the stopped bot.
+  await addPilotBot(env, newBotId);
   await logEvent(
     env,
     "info",
     `Бот «${bot.name}» #${bot.id} остановлен (стратегия #${improvement.source_strategy_id}); запущен улучшенный бот «${nextName}» #${newBotId} со стратегией «${clone.name}»`,
     newBotId,
   );
+  await logLearning(env, {
+    bot_id: newBotId,
+    strategy_id: clone.id,
+    improvement_id: improvement.id,
+    switch_id: switchId,
+    kind: "switch_started",
+    title: `Старт испытания: бот #${newBotId} «${nextName}» на клоне #${clone.id} «${clone.name}»`,
+    summary: `Прежний бот #${bot.id} «${bot.name}» остановлен; старая стратегия #${improvement.source_strategy_id}`,
+    details: {
+      old_bot_id: Number(bot.id),
+      new_bot_id: newBotId,
+      switch_id: switchId,
+      changes: improvement.changes,
+      gate: improvement.gate,
+      lesson_ids: improvement.lesson_ids,
+      trial_min_trades: AUTO_EVAL_MIN_TRADES,
+      trial_max_days: TRIAL_MAX_DAYS,
+    },
+  });
 
   const [freshImprovement, freshSwitch] = await Promise.all([
     getImprovement(env, improvement.id),
@@ -1393,6 +2097,16 @@ export async function rollbackSwitch(
     `Улучшенный бот «${activeBot.name}» #${activeBotId} остановлен; бот «${oldBot.name}» #${oldBotId} возвращён на прежнюю стратегию «${previous.name}» (отмена переключения #${original.id})`,
     oldBotId,
   );
+  await logLearning(env, {
+    bot_id: oldBotId,
+    strategy_id: previous.id,
+    improvement_id: original.improvement_id,
+    switch_id: original.id,
+    kind: "rolled_back",
+    title: `Выполнен откат переключения #${original.id}`,
+    summary: `Улучшенный бот #${activeBotId} «${activeBot.name}» остановлен; бот #${oldBotId} «${oldBot.name}» возвращён на стратегию «${previous.name}» #${previous.id}`,
+    details: { rollback_switch_id: newSwitchId, from_strategy_id: original.to_strategy_id, to_strategy_id: previous.id },
+  });
 
   const fresh = await getSwitch(env, newSwitchId);
   if (!fresh) throw new ImprovementError("Не удалось прочитать результат возврата", 500);

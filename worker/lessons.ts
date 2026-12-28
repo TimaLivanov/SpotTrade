@@ -1,7 +1,15 @@
-import { groqChat, parseJsonObject } from "./ai";
+import { parseJsonObject, selfImproveChat, selfImproveInfo, selfImproveModel } from "./ai";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
 import { isAdaptiveEngine } from "./profiles";
+import {
+  closedTradeSlices,
+  compactSlices,
+  MIN_LESSON_TRADE_REFS,
+  MIN_SLICE_TRADES,
+  MIN_STRATEGY_CHANGE_TRADES,
+  type MarketSlices,
+} from "./learning";
 import { DEFAULT_CONFIG, mergeConfig, type Env, type StrategyConfig } from "./types";
 
 /**
@@ -33,6 +41,8 @@ export interface LessonRow {
   status: LessonStatus;
   evidence: { trade_ids: number[]; note?: string } | null;
   analysis_id: number | null;
+  activated_at: string | null;
+  impact_note: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -95,6 +105,8 @@ export interface BotStats {
   avg_duration_min: number | null;
   exit_reasons: Record<string, number>;
   symbols: Record<string, { trades: number; net: number }>;
+  profit_factor?: number | null;
+  fees_total?: number | null;
 }
 
 // ---------------------------------------------------------------------------
@@ -288,6 +300,8 @@ function rowToLesson(row: any): LessonRow {
     status: ["proposed", "active", "disabled"].includes(row.status) ? row.status : "proposed",
     evidence: parseJson(row.evidence, null as LessonRow["evidence"]),
     analysis_id: row.analysis_id ?? null,
+    activated_at: row.activated_at ?? null,
+    impact_note: row.impact_note ?? null,
     created_at: row.created_at,
     updated_at: row.updated_at,
   };
@@ -314,16 +328,30 @@ export async function listLessons(env: Env, owner: LessonOwner): Promise<LessonR
   return results.map(rowToLesson);
 }
 
-/** Active lesson texts for the entry AI filter (strategy first, then the bot's own). */
-export async function activeLessonTexts(env: Env, owner: LessonOwner, limit = 12): Promise<string[]> {
+export interface ActiveLesson {
+  id: number;
+  text: string;
+}
+
+/**
+ * Active lessons with their ids, so a rejected signal can point at the exact
+ * lesson that blocked it (signals.lesson_id) and the impact is measurable.
+ */
+export async function activeLessons(env: Env, owner: LessonOwner, limit = 12): Promise<ActiveLesson[]> {
   const rows = await env.DB.prepare(
-    `SELECT text FROM strategy_lessons
+    `SELECT id, text FROM strategy_lessons
      WHERE status = 'active' AND ((? IS NOT NULL AND strategy_id = ?) OR (? IS NOT NULL AND strategy_id IS NULL AND bot_id = ?))
      ORDER BY id DESC LIMIT ?`,
   )
     .bind(owner.strategyId, owner.strategyId, owner.botId, owner.botId, limit)
-    .all<{ text: string }>();
-  return rows.results.map((r) => r.text);
+    .all<{ id: number; text: string }>();
+  return rows.results.map((r) => ({ id: Number(r.id), text: r.text }));
+}
+
+/** Active lesson texts for the entry AI filter (strategy first, then the bot's own). */
+export async function activeLessonTexts(env: Env, owner: LessonOwner, limit = 12): Promise<string[]> {
+  const rows = await activeLessons(env, owner, limit);
+  return rows.map((r) => r.text);
 }
 
 export async function addLesson(
@@ -334,16 +362,17 @@ export async function addLesson(
 ): Promise<LessonRow> {
   const clean = text.trim().replace(/\s+/g, " ").slice(0, 240);
   if (clean.length < 8) throw new Error("Урок слишком короткий");
+  const status = options.status ?? "active";
   const row = await env.DB.prepare(
-    `INSERT INTO strategy_lessons (strategy_id, bot_id, text, source, status, evidence, analysis_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?) RETURNING *`,
+    `INSERT INTO strategy_lessons (strategy_id, bot_id, text, source, status, evidence, analysis_id, activated_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ${status === "active" ? "CURRENT_TIMESTAMP" : "NULL"}) RETURNING *`,
   )
     .bind(
       owner.strategyId,
       owner.strategyId !== null ? null : owner.botId,
       clean,
       options.source ?? "manual",
-      options.status ?? "active",
+      status,
       options.evidence ? JSON.stringify(options.evidence) : null,
       options.analysisId ?? null,
     )
@@ -361,9 +390,12 @@ export async function updateLesson(
   const status = patch.status && ["proposed", "active", "disabled"].includes(patch.status) ? patch.status : current.status;
   const text = patch.text !== undefined ? patch.text.trim().replace(/\s+/g, " ").slice(0, 240) : current.text;
   const row = await env.DB.prepare(
-    "UPDATE strategy_lessons SET status = ?, text = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+    `UPDATE strategy_lessons
+        SET status = ?, text = ?, updated_at = CURRENT_TIMESTAMP,
+            activated_at = CASE WHEN ? = 'active' THEN COALESCE(activated_at, CURRENT_TIMESTAMP) ELSE activated_at END
+      WHERE id = ? RETURNING *`,
   )
-    .bind(status, text, id)
+    .bind(status, text, status, id)
     .first<any>();
   return row ? rowToLesson(row) : null;
 }
@@ -586,7 +618,8 @@ export async function botStats(
   const binds = since ? [botId, since] : [botId];
   const { results } = await env.DB.prepare(
     `SELECT s.id, s.symbol, s.reason, s.created_at, s.closed_at, s.amount, s.price,
-            COALESCE(s.net_pnl, s.pnl, 0) AS net, eb.created_at AS opened_at
+            COALESCE(s.net_pnl, s.pnl, 0) AS net, COALESCE(s.fee, 0) AS fee,
+            eb.created_at AS opened_at
      FROM trades s
      LEFT JOIN trades eb ON eb.id = s.entry_trade_id
      WHERE s.side = 'sell' AND COALESCE(eb.bot_id, s.bot_id) = ? ${sinceClause}
@@ -609,17 +642,23 @@ export async function botStats(
   const losers: LosingTrade[] = [];
   let winSum = 0;
   let lossSum = 0;
+  let grossWin = 0;
+  let grossLoss = 0;
+  let feesTotal = 0;
   let durationSum = 0;
   let durationCount = 0;
   for (const row of results) {
     const net = Number(row.net) || 0;
     stats.net_total += net;
+    feesTotal += Number(row.fee) || 0;
     if (net >= 0) {
       stats.wins += 1;
       winSum += net;
+      grossWin += net;
     } else {
       stats.losses += 1;
       lossSum += net;
+      grossLoss += Math.abs(net);
       losers.push({ id: row.id, symbol: row.symbol, net, closed_at: row.closed_at || row.created_at });
     }
     const reasonKey = String(row.reason || "—").replace(/\s*[-\d.,]+\s*$/, "").trim().slice(0, 40) || "—";
@@ -639,26 +678,41 @@ export async function botStats(
   stats.avg_win = stats.wins ? Math.round((winSum / stats.wins) * 10000) / 10000 : null;
   stats.avg_loss = stats.losses ? Math.round((lossSum / stats.losses) * 10000) / 10000 : null;
   stats.avg_duration_min = durationCount ? Math.round(durationSum / durationCount) : null;
+  stats.profit_factor =
+    stats.closed > 0
+      ? grossLoss > 0
+        ? Math.round((grossWin / grossLoss) * 100) / 100
+        : grossWin > 0
+          ? 99
+          : 0
+      : null;
+  stats.fees_total = Math.round(feesTotal * 10000) / 10000;
   for (const sym of Object.values(stats.symbols)) sym.net = Math.round(sym.net * 10000) / 10000;
   return { stats, losers };
 }
 
 const BOT_REVIEW_SYSTEM =
   "Ты — наставник по спотовой алготрейдинговой стратегии (только спот: без плеча, маржи, фьючерсов и шортов). " +
-  "Тебе дают статистику бота и его последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, " +
-  "MFE/MAE, post_exit (что было с ценой 24 ч ПОСЛЕ выхода), причина выхода, сигнал и вердикт ИИ при входе. " +
-  "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки (минимум в двух сделках) и превратить их в (1) уроки — короткие правила, которые " +
-  "ИИ-фильтр будет проверять перед каждым входом, и (2) предложения по изменению числовых параметров стратегии. " +
+  "Тебе дают описание логики движка (engine), статистику бота (stats: WinRate, Profit Factor, комиссии), " +
+  "агрегированные срезы закрытых сделок (market_slices: время выхода МСК, время удержания, причина выхода, символ, режим BTC, тренд 4h) " +
+  "и последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, MFE/MAE, post_exit, причина выхода, сигнал и вердикт ИИ при входе. " +
+  "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки и превратить их в (1) уроки — короткие правила, которые ИИ-фильтр будет проверять перед каждым входом, " +
+  "и (2) предложения по изменению числовых параметров стратегии. " +
   "Опирайся только на переданные числа; не выдумывай. Если повторяющейся ошибки нет — так и скажи, верни пустые списки. " +
+  `ПОРОГИ ВЫБОРКИ (жёстко, защита от подгонки под шум): повторяющаяся ошибка должна подтверждаться минимум ${MIN_LESSON_TRADE_REFS} разобранными сделками; ` +
+  `вывод по срезу из market_slices допустим только если у среза n >= ${MIN_SLICE_TRADES} и ok=true — срезы с ok=false игнорируй полностью; ` +
+  `менять числовые параметры всей стратегии можно только при stats.closed >= ${MIN_STRATEGY_CHANGE_TRADES} и подтверждении минимум ${MIN_LESSON_TRADE_REFS} сделками. ` +
   "ПРОВЕРКА ФАКТАМИ (обязательно): не называй стоп «слишком тесным» и не предлагай увеличивать стоп/initialStopMult/stopLossPct, " +
   "если в post_exit_returned_to_entry у большинства убыточных сделок false или post_exit_max_pct ниже 0: после выхода цена " +
   "не вернулась к входу и более широкий стоп только увеличил бы убыток. Если post_exit_bars=0 (данных после выхода нет) — " +
-  "не делай выводов о тесноте стопа вообще. Проверяй MFE: если mfe_pct мал, проблема во входе (плохой сетап), а не в стопе." +
+  `не делай выводов о тесноте стопа вообще; расширение стопа допустимо только при минимум ${MIN_SLICE_TRADES} сделках с post_exit-фактами и большинстве возвратов к входу. ` +
+  "Проверяй MFE: если mfe_pct мал, проблема во входе (плохой сетап), а не в стопе." +
   "Уроки формулируй как проверяемое условие на языке данных, которые фильтр видит в сетапе (цена, EMA, RSI, MACD, полосы Боллинджера, " +
-  "ATR, объём, расстояние до стопа/тейка, score). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
-  "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов. " +
+  "ATR, объём, расстояние до стопа/тейка, score, момент/RS/режим BTC). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
+  "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов, с trade_ids из разобранных сделок (не менее " +
+  `${MIN_LESSON_TRADE_REFS} сделок). ` +
   "Предложения — только из списка tunable_parameters (строки [path, текущее значение, min, max]), значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
-  "Не предлагай менять параметр, если данных мало. Максимум 4 предложения. " +
+  `В trade_ids предложения укажи не менее ${MIN_LESSON_TRADE_REFS} разобранных сделок. Максимум 4 предложения. ` +
   "Верни СТРОГО JSON:\n" +
   "{\n" +
   '  "verdict": "keep" | "tune" | "rework",\n' +
@@ -686,9 +740,43 @@ export interface BotAnalysisResult {
   losers: LosingTrade[];
   trades_used: Array<{ id: number; symbol: string; net: number; closed_at: string; candles: number }>;
   facts: AnalysisFact[];
+  slices?: MarketSlices;
   cached: boolean;
   min_closed_trades: number;
   min_losing_trades: number;
+}
+
+/**
+ * Compact deterministic description of the current strategy logic. The worker
+ * cannot read TS source files at runtime, so the AI gets this structured
+ * summary instead of raw code — enough to reason about which parameters and
+ * exit mechanics actually drive the trades.
+ */
+export function strategyEngineSummary(config: StrategyConfig): string {
+  if (!isAdaptiveEngine(config)) {
+    const i = config.indicators;
+    return (
+      `Классический движок (${config.timeframe}): EMA ${i.ema.fast}/${i.ema.slow} ${i.ema.enabled ? "вкл" : "выкл"}, ` +
+      `RSI ${i.rsi.buyMin}–${i.rsi.buyMax} ${i.rsi.enabled ? "вкл" : "выкл"}, MACD ${i.macd.fast}/${i.macd.slow}/${i.macd.signal} ${i.macd.enabled ? "вкл" : "выкл"}, ` +
+      `BB ${i.bb.period}/${i.bb.stdDev} ${i.bb.enabled ? "вкл" : "выкл"}, объём ×${i.volume.minRatio} ${i.volume.enabled ? "вкл" : "выкл"}, ` +
+      `ATR период ${i.atr.period}, стоп ${i.atr.slMult}×ATR, тейк ${i.atr.tpMult}×ATR; ` +
+      `выход: EMA-кросс ${config.exit.emaCrossDown ? "вкл" : "выкл"}, stopLossPct=${config.exit.stopLossPct}, takeProfitPct=${config.exit.takeProfitPct}.`
+    );
+  }
+  const p = config.indicators.adaptive;
+  const mf = config.marketFilter;
+  const fixed = (config.indicators.adaptive as unknown as { fixedTarget?: boolean }).fixedTarget;
+  return (
+    `AdaptiveTrend (${config.kind}, ${config.timeframe}): вход по моментуму 4h за ${p.lookback} баров при пороге ${p.entryThreshold}% ` +
+    `(BTC-гейт ${p.btcGate ? "вкл" : "выкл"}, 1h EMA-фильтр ${p.entryEma === "up" ? "вкл" : "выкл"}); ` +
+    `фильтры: RS${p.rsDays}д ≥ ${p.rsMin}×BTC, моментум монеты ${p.coinMomentumDays}д > 0, режим BTC ${p.regimeDays}д ` +
+    `(бык >${p.regimeBullPct}%, медведь <−${p.regimeBearPct}%, bearSizeFactor=${p.bearSizeFactor}); ` +
+    `marketFilter ${mf?.enabled ? "вкл" : "выкл"} (режим ${mf?.btcRegimeMode}, возврат 30д ≥ ${mf?.minCoinReturn30dPct}%, ATR 4h ${mf?.minAtrPct}–${mf?.maxAtrPct}%); ` +
+    `стоп: жёсткий ${p.initialStopMult}×ATR, трейлинг ${p.atrMult}×ATR (ATR ${p.atrPeriod}); ` +
+    `тейк: фиксированный ${fixed === false ? "выкл" : "вкл"}${config.exit.takeProfitPct ? ` ${config.exit.takeProfitPct}%` : ""}, ` +
+    `doubleExit ${config.exit.doubleExit?.enabled ? "вкл" : "выкл"}, momentumExit ${p.momentumExit}%, cooldown после стопа ${p.cooldownStopBars ?? 0} баров 4h; ` +
+    `риск на сделку ${config.risk.riskPerTradePct}%, макс. позиций ${config.risk.maxOpenTrades}, дневной лимит убытка ${config.risk.dailyLossLimitPct}%.`
+  );
 }
 
 async function loadAnalysis(env: Env, id: number): Promise<BotAnalysis | null> {
@@ -732,25 +820,42 @@ export const MIN_LOSING_TRADES = 3;
  */
 export const MIN_CLOSED_TRADES = 10;
 
+/** Default and maximum number of losing trades sent to the AI for review. */
+export const DEFAULT_REVIEW_TRADES = 15;
+export const MAX_REVIEW_TRADES = 15;
+/**
+ * Minimum trade contexts kept in the primary (RouterAI) payload when the
+ * character budget is tight, so MIN_LESSON_TRADE_REFS can actually be met.
+ */
+export const MIN_REVIEW_TRADES = 10;
+
 /**
  * Hard character budget for the review payload. Groq's fallback model
  * (openai/gpt-oss-20b) has an 8000 TPM limit that counts prompt + max_tokens;
  * with the Russian system prompt and ~1400 max_tokens, a payload above ~9000
- * chars overflows it ("Request too large ... Limit 8000").
+ * chars overflows it ("Request too large ... Limit 8000"). RouterAI's GLM-5.3
+ * has a much larger context, so the primary call gets a bigger budget.
  */
 export const MAX_REVIEW_PAYLOAD_CHARS = 9000;
+export const MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI = 32000;
 
 /**
- * Shrink a bot review payload to fit the model's TPM limit. Ordered by how
- * little signal is lost: compact per-trade text first, then the lesson memory,
- * then drop the oldest trade contexts (keeping at least 2 so a repeating
- * pattern is still visible), and only as a last resort strip optional blocks.
+ * Shrink a bot review payload to fit the model budget. Ordered by how little
+ * signal is lost: compact per-trade text first, then memory blocks, then drop
+ * bulky extras while KEEPING all trade contexts (>= minTrades), and only as a
+ * last resort drop oldest trades or strip the payload to core facts.
  */
-export function fitBotReviewPayload(payload: any, maxChars = MAX_REVIEW_PAYLOAD_CHARS): void {
+export function fitBotReviewPayload(
+  payload: any,
+  maxChars = MAX_REVIEW_PAYLOAD_CHARS,
+  minTrades = MIN_REVIEW_TRADES,
+): void {
   const size = () => JSON.stringify(payload).length;
   if (size() <= maxChars) return;
+  const trades: any[] = Array.isArray(payload.losing_trades) ? payload.losing_trades : [];
+  const keepAtLeast = Math.max(1, Math.min(trades.length, minTrades));
 
-  for (const trade of payload.losing_trades || []) {
+  for (const trade of trades) {
     if (Array.isArray(trade.price_path) && trade.price_path.length > 4) {
       trade.price_path = trade.price_path.slice(-4);
     }
@@ -778,40 +883,94 @@ export function fitBotReviewPayload(payload: any, maxChars = MAX_REVIEW_PAYLOAD_
   }
   if (size() <= maxChars) return;
 
-  while (size() > maxChars && Array.isArray(payload.losing_trades) && payload.losing_trades.length > 2) {
+  // Bulky per-trade extras go first, but every trade context stays.
+  for (const trade of trades) {
+    delete trade.price_path;
+    delete trade.entry_signal;
+    delete trade.entry_reason;
+  }
+  if (size() <= maxChars) return;
+
+  // Keep actionable market slices longest: low-sample rows are noise.
+  if (payload.market_slices && typeof payload.market_slices === "object") {
+    for (const key of ["exit_hour_msk", "holding", "exit_reason", "symbol", "btc_regime", "trend4h"]) {
+      const list = payload.market_slices[key];
+      if (Array.isArray(list)) payload.market_slices[key] = list.filter((item: any) => item?.ok !== false);
+    }
+  }
+  if (size() <= maxChars) return;
+  delete payload.existing_lessons;
+  if (size() <= maxChars) return;
+  delete payload.notes;
+  if (size() <= maxChars) return;
+
+  // Compact every trade to the facts needed for pattern-finding, keeping all
+  // contexts (>= minTrades).
+  payload.losing_trades = trades.map((t: any) => {
+    const ex = t.excursions || {};
+    const ind = t.indicators_at_entry || {};
+    return {
+      trade_id: t.trade_id,
+      symbol: t.symbol,
+      entry_time: t.entry_time,
+      exit_time: t.exit_time,
+      duration_minutes: t.duration_minutes,
+      entry_price: t.entry_price,
+      exit_price: t.exit_price,
+      stop_loss: t.stop_loss,
+      take_profit: t.take_profit,
+      net_pnl_usdt: t.net_pnl_usdt,
+      net_pnl_pct: t.net_pnl_pct,
+      exit_reason: t.exit_reason,
+      excursions: {
+        mfe_pct: ex.mfe_pct,
+        mae_pct: ex.mae_pct,
+        post_exit_bars: ex.post_exit_bars,
+        post_exit_max_pct: ex.post_exit_max_pct,
+        post_exit_returned_to_entry: ex.post_exit_returned_to_entry,
+      },
+      indicators_at_entry: t.indicators_at_entry
+        ? {
+            ema_trend: ind.ema_trend,
+            rsi_14: ind.rsi_14,
+            macd_hist: ind.macd_hist,
+            bb_position_0_1: ind.bb_position_0_1,
+            atr_pct: ind.atr_pct,
+            volume_ratio_20: ind.volume_ratio_20,
+            price_vs_high20_pct: ind.price_vs_high20_pct,
+          }
+        : undefined,
+    };
+  });
+  if (size() <= maxChars) return;
+
+  // Strategy logic and aggregate slices are valuable: drop them only after
+  // all trade contexts are compact.
+  delete payload.engine;
+  if (size() <= maxChars) return;
+  delete payload.market_slices;
+  if (size() <= maxChars) return;
+  for (const trade of payload.losing_trades || []) delete trade.indicators_at_entry;
+  if (size() <= maxChars) return;
+
+  while (size() > maxChars && Array.isArray(payload.losing_trades) && payload.losing_trades.length > keepAtLeast) {
     payload.losing_trades.pop();
   }
   if (size() <= maxChars) return;
 
-  const optional: Array<[string, "trade" | "payload"]> = [
-    ["price_path", "trade"],
-    ["entry_signal", "trade"],
-    ["entry_reason", "trade"],
-    ["existing_lessons", "payload"],
-    ["notes", "payload"],
-    ["indicators_at_entry", "trade"],
-  ];
-  for (const [key, where] of optional) {
-    if (size() <= maxChars) return;
-    if (where === "payload") delete payload[key];
-    else for (const trade of payload.losing_trades || []) delete trade[key];
-  }
-  if (size() <= maxChars) return;
-
-  // Last resort: two trades with core facts only.
-  payload.losing_trades = (payload.losing_trades || []).slice(0, 2).map((t: any) => ({
+  // Absolute emergency (Groq TPM fallback): core facts only.
+  payload.losing_trades = (payload.losing_trades || []).map((t: any) => ({
     trade_id: t.trade_id,
     symbol: t.symbol,
     entry_time: t.entry_time,
     exit_time: t.exit_time,
-    entry_price: t.entry_price,
-    exit_price: t.exit_price,
-    stop_loss: t.stop_loss,
-    take_profit: t.take_profit,
     net_pnl_pct: t.net_pnl_pct,
     exit_reason: t.exit_reason,
     excursions: t.excursions,
   }));
+  while (size() > maxChars && Array.isArray(payload.losing_trades) && payload.losing_trades.length > 2) {
+    payload.losing_trades.pop();
+  }
 }
 
 export async function analyzeBot(
@@ -819,7 +978,7 @@ export async function analyzeBot(
   bot: { id: number; name: string; strategy_id: number | null; config: string | null },
   options: { limit?: number; since?: string | null; resultOwner?: LessonOwner } = {},
 ): Promise<BotAnalysisResult> {
-  const limit = Math.min(8, Math.max(MIN_LOSING_TRADES, options.limit ?? 5));
+  const limit = Math.min(MAX_REVIEW_TRADES, Math.max(MIN_REVIEW_TRADES, options.limit ?? DEFAULT_REVIEW_TRADES));
   // Where the analysis knows the strategy's existing lessons from.
   const sourceOwner: LessonOwner = { strategyId: bot.strategy_id, botId: bot.id };
   // Where new lessons and the parameter suggestion are stored. Automatic
@@ -894,9 +1053,12 @@ export async function analyzeBot(
   }
 
   const existingLessons = await listLessons(env, sourceOwner);
+  const slices = await closedTradeSlices(env, bot.id);
   const payload: any = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
+    engine: strategyEngineSummary(config),
     stats,
+    market_slices: compactSlices(slices),
     losing_trades: trades,
     tunable_parameters: reviewTunables(config).map((t) => [t.path, t.value, t.min, t.max]),
     existing_lessons: existingLessons
@@ -905,6 +1067,8 @@ export async function analyzeBot(
       .map((l) => ({ text: l.text, status: l.status })),
     notes: [
       "tunable_parameters — массивы [path, текущее значение, min, max].",
+      `Защита от подгонки: уроки/выводы — минимум ${MIN_LESSON_TRADE_REFS} сделок; срезы market_slices — только ok=true (n>=${MIN_SLICE_TRADES}); числовые параметры стратегии — только при stats.closed>=${MIN_STRATEGY_CHANGE_TRADES}.`,
+      "engine — детерминированное описание логики движка; ИИ не меняет код, только параметры из tunable_parameters и уроки.",
       isAdaptiveEngine(config)
         ? "Стратегия AdaptiveTrend: перечислены только параметры, реально влияющие на её движок. Старые уроки про RSI buyMin/MACD/Боллинджер/ATR классического движка к ней не применяются."
         : "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
@@ -913,29 +1077,38 @@ export async function analyzeBot(
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
-  fitBotReviewPayload(payload);
+  const payloadLimit =
+    selfImproveInfo(env).provider === "routerai" ? MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI : MAX_REVIEW_PAYLOAD_CHARS;
+  fitBotReviewPayload(payload, payloadLimit, MIN_REVIEW_TRADES);
 
   const messages = [
     { role: "system" as const, content: BOT_REVIEW_SYSTEM },
     { role: "user" as const, content: JSON.stringify(payload) },
   ];
   let content: string;
+  let model = selfImproveModel(env);
   try {
-    content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    const reply = await selfImproveChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    content = reply.content;
+    model = reply.model;
   } catch (first) {
     const msg = first instanceof Error ? first.message : String(first);
     if (!/request too large|tokens per minute|\bTPM\b|limit \d+/i.test(msg)) throw first;
     // The model rejected the request for exceeding its TPM limit: shrink the
     // payload once and retry instead of losing the improvement window.
-    fitBotReviewPayload(payload, 5500);
+    fitBotReviewPayload(payload, 5500, MIN_LESSON_TRADE_REFS);
     messages[1].content = JSON.stringify(payload);
-    content = await groqChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    const reply = await selfImproveChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    content = reply.content;
+    model = reply.model;
   }
   let parsed = parseJsonObject<any>(content);
   if (!parsed) {
     // Reasoning models sometimes wrap the JSON or answer in prose: one
     // plain-text retry lets parseJsonObject pull the object out.
-    content = await groqChat(env, messages, { json: false, temperature: 0.1, maxTokens: 1400 });
+    const reply = await selfImproveChat(env, messages, { json: false, temperature: 0.1, maxTokens: 1400 });
+    content = reply.content;
+    model = reply.model;
     parsed = parseJsonObject<any>(content);
   }
   if (!parsed) throw new Error("ИИ вернул ответ без JSON");
@@ -963,7 +1136,7 @@ export async function analyzeBot(
       JSON.stringify(tradesUsed.map((t) => t.id)),
       JSON.stringify(patterns),
       content.slice(0, 12000),
-      env.GROQ_MODEL || "openai/gpt-oss-120b",
+      model,
     )
     .first<{ id: number }>();
   const analysisId = analysisRow?.id ?? null;
@@ -1011,6 +1184,7 @@ export async function analyzeBot(
     losers,
     trades_used: tradesUsed,
     facts,
+    slices,
     cached: false,
     min_closed_trades: MIN_CLOSED_TRADES,
     min_losing_trades: MIN_LOSING_TRADES,

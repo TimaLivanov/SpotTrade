@@ -444,6 +444,35 @@ export function evaluateAdaptiveEntry(
   features.price = price;
   if (!(price > 0) || candles.length < 60) return none("Мало данных");
 
+  // Fail closed when the daily history is missing. Each of these filters
+  // silently passed a null daily array before, so a deferred daily refresh
+  // (budget saved for the bots) or a new listing would have traded coins with
+  // no relative strength, regime or 30-day trend check at all. Requiring the
+  // full lookback keeps the live rule identical to the backtest.
+  const mf = config.marketFilter;
+  const mfEnabled = mf?.enabled !== false;
+  const mfRet30 = mfEnabled ? Number(mf?.minCoinReturn30dPct ?? 0) : 0;
+  const mfBtcRegime = mfEnabled ? String(mf?.btcRegimeMode ?? "off") !== "off" : false;
+  const btcGate = p.btcGate !== false;
+  const coinDailyNeed = Math.max(
+    1,
+    p.rsDays > 0 ? p.rsDays + 1 : 1,
+    p.coinMomentumDays > 0 ? p.coinMomentumDays + 1 : 1,
+    mfRet30 !== 0 ? 31 : 1,
+  );
+  const btcDailyNeed = Math.max(
+    1,
+    p.rsDays > 0 ? p.rsDays + 1 : 1,
+    btcGate && p.regimeDays > 0 ? p.regimeDays + 1 : 1,
+    mfBtcRegime ? 31 : 1,
+  );
+  if (coinDailyNeed > 1 && (!ctx.dailyCloses || ctx.dailyCloses.length < coinDailyNeed)) {
+    return none(`Мало дневных данных по монете (${ctx.dailyCloses?.length ?? 0}/${coinDailyNeed}) — вход отложен`);
+  }
+  if (btcDailyNeed > 1 && (!ctx.btcDailyCloses || ctx.btcDailyCloses.length < btcDailyNeed)) {
+    return none(`Мало дневных данных BTC (${ctx.btcDailyCloses?.length ?? 0}/${btcDailyNeed}) — вход отложен`);
+  }
+
   // Indicator context for the AI filter's red-flag checks (EMA stretch, RSI).
   // Informational only: Adaptive's own entry rule does not read these.
   const closes1h = candles.map((c) => c.close);
@@ -499,7 +528,6 @@ export function evaluateAdaptiveEntry(
 
   // 2. BTC 4h direction — the market's barometer. Skipped when the strategy
   //    row turns the BTC gate off (experiment: strong coins vs a falling BTC).
-  const btcGate = p.btcGate !== false;
   if (!btcGate) reasons.push("⚠️ Эксперимент: фильтры BTC отключены — монета оценивается сама по себе");
   if (btcGate && ctx.btcTrend && ctx.btcTrend.trend) {
     features.btcTrend4h = ctx.btcTrend.trend;
@@ -620,17 +648,20 @@ export function evaluateAdaptiveEntry(
   const riskAtr = p.initialStopMult > 0 ? p.initialStopMult : p.atrMult;
   // An explicit takeProfitPct wins without the ATR floor or the ATR ceiling:
   // the user's percentage is honoured exactly (same rule as protectiveLevels).
-  const targetPrice = configuredTpPct > 0
-    ? roundPrice(price * (1 + configuredTpPct / 100))
-    : roundPrice(
-        Math.min(
-          Math.max(price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR), price + atr4h),
-          price * (1 + MAX_TP_PCT / 100),
-        ),
-      );
+  const fixedTargetEnabled = (p as typeof p & { fixedTarget?: boolean }).fixedTarget !== false;
+  const targetPrice = !fixedTargetEnabled
+    ? null
+    : configuredTpPct > 0
+      ? roundPrice(price * (1 + configuredTpPct / 100))
+      : roundPrice(
+          Math.min(
+            Math.max(price + Math.max(atr4h * 2, riskAtr * atr4h * MIN_RR), price + atr4h),
+            price * (1 + MAX_TP_PCT / 100),
+          ),
+        );
 
   features.stop_pct = round(stopPct, 2);
-  features.target_pct = round(((targetPrice - price) / price) * 100, 2);
+  features.target_pct = targetPrice !== null ? round(((targetPrice - price) / price) * 100, 2) : null;
 
   // Honest confidence: how strong the momentum is, whether it just turned,
   // how the coin fares against BTC, and the regime.
@@ -775,12 +806,15 @@ export function manageAdaptive(
   //    по умолчанию 0.8), переносим стоп на безубыток, остаток держим на
   //    трейлинге от пика. Доля берётся из конфига стратегии, а не зашита в коде.
   // ------------------------------------------------------------------
+  const doubleExit = config.exit.doubleExit as typeof config.exit.doubleExit & { partialTakeAtrMult?: number };
+  const partialEnabled = doubleExit?.enabled !== false;
+  const partialTakeMult = Number(doubleExit?.partialTakeAtrMult) > 0 ? Number(doubleExit.partialTakeAtrMult) : 1;
   const rawPartial = Number(config.exit.doubleExit?.partialExitRatio);
   const partialRatio = Number.isFinite(rawPartial) && rawPartial > 0 && rawPartial < 1 ? rawPartial : 0.8;
   const partialPct = Math.round(partialRatio * 100);
   // Actual entry fee when known; otherwise the standard cost model.
   const breakEvenPct = breakevenCostPct(position.entry_fee_pct ?? null);
-  if (!partialDone && atr4h && atr4h > 0 && price >= entry + atr4h) {
+  if (partialEnabled && !partialDone && atr4h && atr4h > 0 && price >= entry + partialTakeMult * atr4h) {
     const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
     // Break-even after commissions/slippage, not raw entry: otherwise the
     // runner closing at entry still loses the round-trip cost.
@@ -788,7 +822,7 @@ export function manageAdaptive(
     return {
       exit: {
         exit: true,
-        reason: `Частичный выход ${partialPct}%: цена +1×ATR (${roundPrice(entry + atr4h)})`,
+        reason: `Частичный выход ${partialPct}%: цена +${partialTakeMult}×ATR (${roundPrice(entry + partialTakeMult * atr4h)})`,
         price,
         kind: "target",
         partial_exit_ratio: partialRatio,

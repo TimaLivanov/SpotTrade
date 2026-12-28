@@ -1,5 +1,5 @@
 import { aiConfirmSignal, buildMarketContext, type AiTrackRecord, type AiVerdict } from "./ai";
-import { activeLessonTexts } from "./lessons";
+import { activeLessons } from "./lessons";
 import { getNewsDigest } from "./news";
 import { getTradingMode, logEvent, tradingEnabled } from "./db";
 import {
@@ -75,6 +75,8 @@ interface OpenPositionRow {
   partial_exit_done: number | null;
   /** Highest close seen since entry — used for trailing-from-peak after partial exit. */
   highest_price: number | null;
+  /** Lowest price seen since entry — MFE/MAE diagnostics at exit. */
+  lowest_price?: number | null;
   updated_at: string | null;
   opened_at: string | null;
   bot_id: number | null;
@@ -147,6 +149,7 @@ interface ManagedPosition {
   trailing_stop: number | null;
   partial_exit_done: number | null;
   highest_price: number | null;
+  lowest_price?: number | null;
   updated_at: string | null;
   opened_at: string | null;
   bot_id: number | null;
@@ -471,6 +474,12 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
   // spent, and every bot silently lost those two filters for the whole cycle.
   const btcDaily = dailyList.findIndex((f) => f.symbol === btc);
   if (btcDaily > 0) dailyList.unshift(dailyList.splice(btcDaily, 1)[0]);
+  // Reserve the minimum the bots need for AI verdicts and execution: daily
+  // candles older than TTL can wait one minute in the D1 cache, while a cycle
+  // whose Phase 3 is skipped cannot manage exits at all. Stale rows are tried
+  // again next tick (fresh ones cost no network request), so a 21-symbol book
+  // finishes its daily refresh across two ticks instead of starving the bots.
+  const botReserve = plans.length * MIN_BUDGET_PER_BOT;
   // When every venue is paused (rate limit + geo-block) stop asking: each further
   // call would only repeat the same error and flood the event log with copies.
   let pause = allSourcesPaused();
@@ -484,6 +493,7 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     );
   }
   let budgetNote: string | null = null;
+  let deferredNote: string | null = null;
   for (const item of [...fetchList, ...dailyList]) {
     const key = marketKey(item.exchange, item.symbol, item.timeframe);
     if (pause) {
@@ -498,13 +508,18 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
       continue;
     }
     try {
-      market.set(key, await fetchCandles(env, item.exchange, item.symbol, item.timeframe, item.timeframe === DAILY_TIMEFRAME ? 90 : 300));
+      const daily = item.timeframe === DAILY_TIMEFRAME;
+      market.set(
+        key,
+        await fetchCandles(env, item.exchange, item.symbol, item.timeframe, daily ? 90 : 300, daily ? botReserve : 0),
+      );
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       failed.set(key, message);
       // A coin without daily history (new listing, venue gap) is not an error
       // worth a line every cycle: the strategy simply skips it.
       const overBudget = /исчерпан лимит/.test(message);
+      const deferred = /обновление отложено/.test(message);
       if (overBudget) {
         budgetNote =
           budgetNote ??
@@ -512,8 +527,12 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
             ? "Дневные свечи не обновлены для части монет — лимит запросов Cloudflare на этот цикл"
             : "Часть свечей 1h не обновлена — лимит запросов Cloudflare на этот цикл");
       }
+      if (deferred && !deferredNote) {
+        deferredNote = "Часть дневных свечей обновим следующим циклом — бюджет сохранён для решений ботов";
+      }
       const quiet =
         overBudget ||
+        deferred ||
         (item.timeframe === DAILY_TIMEFRAME &&
           /нет свечей|пустой ответ|не найден|Instrument|нет данных|в паузе|50011/i.test(message));
       if (!quiet) await logEvent(env, "warning", `Нет данных ${item.symbol} (${item.timeframe}): ${message}`, item.botId);
@@ -531,23 +550,17 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
     }
   }
   if (budgetNote) await logEvent(env, "warning", budgetNote, null);
+  if (deferredNote) await logEvent(env, "info", deferredNote, null);
 
   // Phase 2b — every open position must have its stop/target watched, even
   // when its coin left the bot's list (pruned, edited) or it was opened by
   // hand. Runs before the bots so capital protection gets budget first.
   await protectOpenPositions(env, plans, market, failed, tradingMode.effective, result);
 
-  // Phase 3 — run each bot on the shared market data.
+  // Phase 3 — run each bot on the shared market data. A low request budget
+  // must never skip the whole bot: exits were already decided from the fetched
+  // 1h bars, and entry AI is fail-closed on its own when the budget is gone.
   for (const plan of plans) {
-    if (subrequestBudgetLeft() < MIN_BUDGET_PER_BOT) {
-      const message = "Пропущен в этом цикле: исчерпан лимит внешних запросов Cloudflare (50/запуск)";
-      result.errors.push(`Бот #${plan.bot.id}: ${message}`);
-      await env.DB.prepare("UPDATE bots SET last_error = ?, last_run = CURRENT_TIMESTAMP WHERE id = ?")
-        .bind(message, plan.bot.id)
-        .run();
-      await logEvent(env, "warning", message, plan.bot.id);
-      continue;
-    }
     try {
       await runBot(env, plan, enabled, result, tradingMode.effective, market, failed);
     } catch (error) {
@@ -663,6 +676,7 @@ function isRoutineRiskRejection(reason: string): boolean {
     /Некорректный стоп-лосс/i.test(reason) ||
     /запрещает новые входы/i.test(reason) ||
     /ниже минимума .*комиссии/i.test(reason) ||
+    /Портфельный лимит/i.test(reason) ||
     /Торговля выключена/i.test(reason)
   );
 }
@@ -708,6 +722,7 @@ async function runBot(
   const { bot, account, config, symbols, invalid, windowMinutes } = plan;
   const dryRun = config.execution.mode !== "live" || globalMode === "demo";
   let noData = 0;
+  let dailyMissing = 0;
   // Why some coins were not traded this cycle; written to the bot card at the end.
   const notes: string[] = [];
   const btcSymbol = toCanonicalSymbol("BTC/USDT");
@@ -773,11 +788,14 @@ async function runBot(
   const cooldownBars = adaptive ? Number(config.indicators.adaptive.cooldownStopBars) || 0 : 0;
   const stopCooldownSymbols = new Set<string>();
   if (cooldownBars > 0) {
+    // Account-wide: a stop on one bot must not let the other bot (or the
+    // same bot after autoselect shuffles the list) buy the same falling coin
+    // minutes later. Loss closures of any kind also arm the cooldown.
     const cooldownRows = await env.DB.prepare(
-      "SELECT DISTINCT symbol FROM trades WHERE bot_id = ? AND side = 'sell' AND closed_at >= datetime('now', ?) " +
-        "AND (reason LIKE '%Стоп-лосс%' OR reason LIKE '%Трейлинг-стоп%')",
+      "SELECT DISTINCT symbol FROM trades WHERE exchange_account_id = ? AND side = 'sell' AND closed_at >= datetime('now', ?) " +
+        "AND (reason LIKE '%Стоп-лосс%' OR reason LIKE '%Трейлинг-стоп%' OR COALESCE(net_pnl, 0) < 0)",
     )
-      .bind(bot.id, `-${cooldownBars * 4} hours`)
+      .bind(account.id, `-${cooldownBars * 4} hours`)
       .all<{ symbol: string }>();
     for (const row of cooldownRows.results || []) stopCooldownSymbols.add(toCanonicalSymbol(row.symbol));
   }
@@ -795,7 +813,7 @@ async function runBot(
     notes.push("Нет данных BTC — 4h-направление рынка не проверяется");
   }
   if (adaptive && !btcDailyCloses) {
-    notes.push("Нет дневных данных BTC — относительная сила и режим рынка не проверяются");
+    notes.push("Нет дневных данных BTC — входы с дневными фильтрами отложены до обновления свечей");
   }
   // Profile bot (B): one bot, per-coin style templates from the daily review.
   // Style bot (C): one template from the strategy row for every coin.
@@ -821,12 +839,22 @@ async function runBot(
       // updated_at is the moment the position (or its levels) last changed; the
       // exit scan starts there so a level edit never triggers on older bars.
       const position = await env.DB.prepare(
-        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
+        "SELECT id, bot_id, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, lowest_price, updated_at, opened_at, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct FROM positions WHERE exchange_account_id = ? AND symbol = ? AND bot_id = ? AND status = 'open' AND amount > 0",
       )
         .bind(account.id, symbol, bot.id)
         .first<ManagedPosition>();
 
       if (position) {
+        // Track the lowest price since entry for MFE/MAE diagnostics. The
+        // highest price is already persisted by the exit logic; the low is
+        // independent of exits and cheap to update only on a new low.
+        const newLowest = position.lowest_price != null ? Math.min(position.lowest_price, price) : price;
+        if (position.lowest_price == null || newLowest < position.lowest_price) {
+          await env.DB.prepare("UPDATE positions SET lowest_price = ? WHERE id = ?")
+            .bind(newLowest, position.id)
+            .run();
+          position.lowest_price = newLowest;
+        }
         // Exit config follows the strategy the position was opened with; a
         // strategy switch or daily reclassification must not change the trail
         // of an already open trade.
@@ -946,10 +974,12 @@ async function runBot(
       if (config.kind === "profile" && profileStyle === "avoid") continue;
       const entryConfig = fixedStyleConfig ?? (profileStyle ? applyStyle(config, profileStyle) : config);
       const entryStyle: CoinStyle | null = fixedStyle ?? profileStyle;
+      const coinDailyCloses = adaptive ? closedDaily(symbol) : null;
+      if (adaptive && !coinDailyCloses) dailyMissing += 1;
       const evaluation = adaptive
         ? evaluateAdaptiveEntry(symbol, candles, entryConfig, trendFor(symbol), {
             btcTrend,
-            dailyCloses: closedDaily(symbol),
+            dailyCloses: coinDailyCloses,
             btcDailyCloses,
             lastBarForming: true,
             now: Date.now(),
@@ -988,6 +1018,10 @@ async function runBot(
         continue;
       }
       const sizeFactor = adaptive ? Number(evaluation.signal.size_factor ?? 1) : 1;
+      // Snapshot of the setup's indicators at decision time: makes the
+      // post-trade breakdown (EMA state, momentum, RS, ATR, confidence parts)
+      // possible without recomputing candles later.
+      const featuresJson = JSON.stringify(evaluation.features ?? {}).slice(0, 4000);
 
       const pending = await env.DB.prepare(
         "SELECT id FROM signals WHERE bot_id = ? AND symbol = ? AND side = 'buy' AND created_at >= datetime('now', ?) " +
@@ -1014,10 +1048,13 @@ async function runBot(
       let verdict: { action: string; confidence: number; reason: string } | undefined;
       let status = "approved";
       let rejection = "";
+      let lessonId: number | null = null;
 
       // AI is always on: every setup gets a verdict from the model. Approved
-      // lessons are part of the AI filter's rulebook for this bot.
-      const lessons = await activeLessonTexts(env, { strategyId: bot.strategy_id ?? null, botId: bot.id });
+      // lessons are part of the AI filter's rulebook for this bot; their ids
+      // travel with the rejection so the lesson impact is measurable.
+      const lessonRows = await activeLessons(env, { strategyId: bot.strategy_id ?? null, botId: bot.id });
+      const lessons = lessonRows.map((lesson) => lesson.text);
       // A Groq call is an external request too; with the free plan's 50-request
       // budget nearly spent, skip the verdict rather than fail the whole cycle.
       const ai: AiVerdict =
@@ -1042,7 +1079,7 @@ async function runBot(
           const pendingReason = `ИИ недоступен — повтор в окне 15 мин: ${ai.reason}`.slice(0, 1000);
           if (pending?.id) {
             await env.DB.prepare(
-              "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, " +
+              "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, features = ?, " +
                 "ai_action = 'hold', ai_confidence = 0, ai_reason = ?, decision = ?, status = 'pending_ai' WHERE id = ?",
             )
               .bind(
@@ -1052,6 +1089,7 @@ async function runBot(
                 signal.take_profit,
                 signal.confidence,
                 signal.reason.slice(0, 1000),
+                featuresJson,
                 ai.reason.slice(0, 500),
                 pendingReason,
                 pending.id,
@@ -1059,8 +1097,8 @@ async function runBot(
               .run();
           } else {
             await env.DB.prepare(
-              "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason, decision) " +
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_ai', 'hold', 0, ?, ?)",
+              "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, features, status, ai_action, ai_confidence, ai_reason, decision) " +
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending_ai', 'hold', 0, ?, ?)",
             )
               .bind(
                 bot.id,
@@ -1072,6 +1110,7 @@ async function runBot(
                 signal.take_profit,
                 signal.confidence,
                 signal.reason.slice(0, 1000),
+                featuresJson,
                 ai.reason.slice(0, 500),
                 pendingReason,
               )
@@ -1086,6 +1125,9 @@ async function runBot(
         // low confidence is a shrug, not a veto: the setup goes through.
         status = "rejected";
         const lessonTag = ai.lesson_index ? ` [урок №${ai.lesson_index}]` : "";
+        if (ai.lesson_index && lessons.length && ai.lesson_index >= 1 && ai.lesson_index <= lessonRows.length) {
+          lessonId = lessonRows[ai.lesson_index - 1].id;
+        }
         const flagTag = ai.flags?.length ? ` [${ai.flags.join(", ")}]` : "";
         rejection = `ИИ: hold (${(ai.confidence * 100).toFixed(0)}%)${flagTag}${lessonTag} — ${ai.reason}`;
       } else if (blocking && ai.action === "sell") {
@@ -1105,7 +1147,7 @@ async function runBot(
       let rowId: number | null = null;
       if (pending?.id) {
         await env.DB.prepare(
-          "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, " +
+          "UPDATE signals SET strategy_id = ?, entry = ?, stop_loss = ?, take_profit = ?, confidence = ?, reason = ?, features = ?, " +
             "status = 'approved', ai_action = ?, ai_confidence = ?, ai_reason = ?, trade_id = NULL WHERE id = ?",
         )
           .bind(
@@ -1115,6 +1157,7 @@ async function runBot(
             signal.take_profit,
             signal.confidence,
             signal.reason.slice(0, 1000),
+            featuresJson,
             verdict?.action ?? null,
             verdict ? Math.round(verdict.confidence * 100) / 100 : null,
             verdict?.reason?.slice(0, 500) ?? null,
@@ -1124,7 +1167,7 @@ async function runBot(
         rowId = pending.id;
       } else {
         const signalId = await env.DB.prepare(
-          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?) RETURNING id",
+          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, features, status, ai_action, ai_confidence, ai_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'approved', ?, ?, ?) RETURNING id",
         )
           .bind(
             bot.id,
@@ -1136,6 +1179,7 @@ async function runBot(
             signal.take_profit,
             signal.confidence,
             signal.reason.slice(0, 1000),
+            featuresJson,
             verdict?.action ?? null,
             verdict ? Math.round(verdict.confidence * 100) / 100 : null,
             verdict?.reason?.slice(0, 500) ?? null,
@@ -1215,14 +1259,14 @@ async function runBot(
 
       if (rowId) {
         await env.DB.prepare(
-          "UPDATE signals SET status = ?, decision = ?, trade_id = ?, confidence = ? WHERE id = ?",
+          "UPDATE signals SET status = ?, decision = ?, trade_id = ?, confidence = ?, lesson_id = COALESCE(?, lesson_id) WHERE id = ?",
         )
-          .bind(status, decisionText(status, rejection, tradeId, signal, dryRun), tradeId, signal.confidence, rowId)
+          .bind(status, decisionText(status, rejection, tradeId, signal, dryRun), tradeId, signal.confidence, lessonId, rowId)
           .run();
       } else {
         // RETURNING is not available on this D1 build: fall back to a plain insert.
         await env.DB.prepare(
-          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason, decision, trade_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "INSERT INTO signals (bot_id, strategy_id, symbol, side, entry, stop_loss, take_profit, confidence, reason, status, ai_action, ai_confidence, ai_reason, decision, trade_id, lesson_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
           .bind(
             bot.id,
@@ -1240,6 +1284,7 @@ async function runBot(
             verdict?.reason?.slice(0, 500) ?? null,
             decisionText(status, rejection, tradeId, signal, dryRun),
             tradeId,
+            lessonId,
           )
           .run();
       }
@@ -1267,6 +1312,9 @@ async function runBot(
     }
     notes.push(`Нет данных по ${noData} монет(ам)${reasons.size ? `: ${[...reasons].join("; ")}` : ""}`);
   }
+  if (dailyMissing > 0) {
+    notes.push(`Нет дневных свечей по ${dailyMissing} монет(ам) — входы отложены до обновления`);
+  }
   await env.DB.prepare(
     "UPDATE bots SET last_run = CURRENT_TIMESTAMP, last_error = ? WHERE id = ?",
   )
@@ -1292,7 +1340,7 @@ async function protectOpenPositions(
   result: CycleResult,
 ): Promise<void> {
   const { results: positions } = await env.DB.prepare(
-    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct
+    `SELECT id, symbol, amount, avg_price, stop_loss, take_profit, trailing_stop, partial_exit_done, highest_price, lowest_price, updated_at, opened_at, bot_id, exchange_account_id, profile_style, break_level, break_below, break_alerted, exit_config, entry_fee_pct
      FROM positions WHERE status = 'open' AND amount > 0`,
   ).all<OpenPositionRow>();
   if (!positions.length) return;
@@ -1403,6 +1451,13 @@ async function protectOpenPositions(
         continue;
       }
       const price = candles[candles.length - 1]?.close ?? position.avg_price;
+      const orphanLowest = position.lowest_price != null ? Math.min(position.lowest_price, price) : price;
+      if (position.lowest_price == null || orphanLowest < position.lowest_price) {
+        await env.DB.prepare("UPDATE positions SET lowest_price = ? WHERE id = ?")
+          .bind(orphanLowest, position.id)
+          .run();
+        position.lowest_price = orphanLowest;
+      }
       // Current price is part of the peak before the strategy runs (see runBot).
       const newHighest = position.highest_price != null
         ? Math.max(position.highest_price, price)

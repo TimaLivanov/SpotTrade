@@ -3,7 +3,6 @@ import {
   Bot,
   BrainCircuit,
   History,
-  Layers,
   PlugZap,
   Settings,
   TrendingUp,
@@ -22,7 +21,6 @@ export interface NavItem {
 export const NAV_ITEMS: NavItem[] = [
   { href: "/", label: "Обзор", icon: Activity },
   { href: "/bots", label: "Боты", icon: Bot },
-  { href: "/strategies", label: "Стратегии", icon: Layers },
   { href: "/backtest", label: "Бэктест", icon: History },
   { href: "/portfolio", label: "Портфель", icon: Wallet },
   { href: "/charts", label: "Графики", icon: TrendingUp },
@@ -32,7 +30,7 @@ export const NAV_ITEMS: NavItem[] = [
 ];
 
 /** Five primary tabs always visible in the mobile bottom bar. */
-export const MOBILE_PRIMARY_HREFS = ["/", "/bots", "/strategies", "/portfolio", "/ai"];
+export const MOBILE_PRIMARY_HREFS = ["/", "/bots", "/backtest", "/portfolio", "/ai"];
 
 export const PRIMARY_NAV_ITEMS = MOBILE_PRIMARY_HREFS
   .map((href) => NAV_ITEMS.find((item) => item.href === href))

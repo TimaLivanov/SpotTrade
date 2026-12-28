@@ -1,4 +1,4 @@
-import { aiChat, aiConfirmSignal, aiMarketAnalysis, buildMarketContext } from "./ai";
+import { aiChat, aiConfirmSignal, aiMarketAnalysis, buildMarketContext, selfImproveInfo } from "./ai";
 import { backtestSymbol, barsForDays, summarizeBacktest, type BacktestReport } from "./backtest";
 import { checkPassword, createToken, isAuthorized } from "./auth";
 import { decryptSecret, encryptSecret, maskSecret } from "./crypto";
@@ -71,10 +71,16 @@ import {
   targetMet,
   type OptimizeAttempt,
 } from "./optimizer";
-import { handleUpdate, sendImprovementProposal, tgSendStrict } from "./telegram";
+import {
+  handleUpdate,
+  sendImprovementProposal,
+  sendLearningProgress,
+  sendLearningTrialResult,
+  sendLearningTrialStarted,
+  tgSendStrict,
+} from "./telegram";
 import {
   applyImprovementSwitch,
-  evaluateAutoSwitches,
   ImprovementError,
   listImprovements,
   listSwitches,
@@ -85,6 +91,7 @@ import {
 import { parseSignal } from "./signal_parser";
 import { isTradableBase } from "./universe";
 import { newsSnapshot, refreshNewsIfDue } from "./news";
+import { closedTradeSlices, learningOverview } from "./learning";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -1046,6 +1053,14 @@ export default {
       }
 
       // --- Automatic strategy improvement ---
+      if (path === "/api/v1/learning" && method === "GET") {
+        const botId = Number(url.searchParams.get("bot_id") || 0) || null;
+        const limit = Math.max(5, Math.min(100, Number(url.searchParams.get("limit") || "30") || 30));
+        const overview = await learningOverview(env, { botId, limit });
+        const slices = botId ? await closedTradeSlices(env, botId) : null;
+        return json({ ...overview, ai: selfImproveInfo(env), slices });
+      }
+
       if (path === "/api/v1/improvements" && method === "GET") {
         const limit = Math.max(1, Math.min(200, Number(url.searchParams.get("limit") || "100") || 100));
         const [improvements, switches] = await Promise.all([
@@ -1058,10 +1073,9 @@ export default {
       if (path === "/api/v1/improvements/run" && method === "POST") {
         const body = (await request.json().catch(() => ({}))) as { bot_id?: number };
         const botId = Number(body.bot_id || 0) || undefined;
+        resetSubrequestBudget();
         const summary = await runAutoImprovements(env, { botId });
-        for (const improvement of summary.created) {
-          await sendImprovementProposal(env, improvement);
-        }
+        await notifyLearningSummary(env, summary);
         return json(summary);
       }
 
@@ -1920,7 +1934,7 @@ export default {
         const open = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open'").first<{ total: number }>();
         if ((open?.total ?? 0) > 0) return error("Нельзя сбросить статистику при открытых позициях", 409);
         const before: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal"]) {
           const row = await env.DB.prepare(`SELECT COUNT(*) AS total FROM ${table}`).first<{ total: number }>().catch(() => ({ total: 0 }));
           before[table] = Number(row?.total || 0);
         }
@@ -1928,7 +1942,7 @@ export default {
           await env.DB.prepare(`DELETE FROM ${table}`).run().catch(() => undefined);
         }
         const removed: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal"]) {
           removed[table] = before[table] || 0;
         }
         await setSetting(env.DB, "reset_trade_id", "0");
@@ -2773,9 +2787,57 @@ export default {
    */
   async scheduled(event: ScheduledController, env: Env, ctx: ExecutionContext): Promise<void> {
     if (!env?.DB) return;
+    if (event?.cron === LEARNING_CRON) {
+      ctx.waitUntil(learningTick(env));
+      return;
+    }
     ctx.waitUntil(scheduledTick(env));
   },
 };
+
+/** Cron for the autonomous learning loop; kept out of the minute trading cycle. */
+const LEARNING_CRON = "*/15 * * * *";
+
+type LearningSummary = Awaited<ReturnType<typeof runAutoImprovements>>;
+
+/** Sends Telegram cards for what the learning tick did. */
+async function notifyLearningSummary(env: Env, summary: LearningSummary): Promise<void> {
+  const appliedIds = new Set(summary.applied.map((item) => item.improvement.id));
+  for (const item of summary.applied) {
+    await sendLearningTrialStarted(env, item.improvement);
+  }
+  for (const improvement of summary.created) {
+    if (!appliedIds.has(improvement.id)) await sendImprovementProposal(env, improvement);
+  }
+  for (const item of summary.progress || []) {
+    await sendLearningProgress(env, item);
+  }
+  for (const item of summary.evaluated || []) {
+    await sendLearningTrialResult(env, item);
+  }
+}
+
+/**
+ * Separate cron tick (`*\/15 * * * *`): judging running trials + the AI
+ * review + the A/B backtest gate + Telegram. It runs in its own invocation,
+ * so it gets a fresh 50-request budget and never competes with stops/exits of
+ * the minute trading cycle.
+ */
+async function learningTick(env: Env): Promise<void> {
+  if (!env?.DB) return;
+  resetSubrequestBudget();
+  const now = Date.now();
+  if (!(await acquireLock(env, "learning_lock", now, 10 * 60_000))) return;
+  try {
+    const summary = await runAutoImprovements(env);
+    await notifyLearningSummary(env, summary);
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    await logEvent(env, "warning", `Цикл обучения не выполнен: ${message}`.slice(0, 500), null);
+  } finally {
+    await setSetting(env.DB, "learning_lock", "0").catch(() => undefined);
+  }
+}
 
 /**
  * Cron trigger (`*\/1 * * * *` in wrangler.toml) — the only thing that makes
@@ -2802,7 +2864,7 @@ export default {
 async function scheduledTick(env: Env): Promise<void> {
   if (!env?.DB) return;
   const now = Date.now();
-  if (!(await acquireCycleLock(env, now))) return;
+  if (!(await acquireLock(env, CYCLE_LOCK_KEY, now, CYCLE_LOCK_STALE_MS))) return;
   try {
     const result = await runCycle(env);
     // Per-bot and per-symbol reasons are already in `bots.last_error` and the
@@ -2833,29 +2895,6 @@ async function scheduledTick(env: Env): Promise<void> {
         await logEvent(env, "warning", `Новостной фон не обновлён: ${message}`.slice(0, 500), null);
       }
     }
-    // Judge already-switched auto-improvements (no network requests): after
-    // enough closed trades either archive the old strategy or roll back.
-    try {
-      await evaluateAutoSwitches(env);
-    } catch (cause) {
-      const message = cause instanceof Error ? cause.message : String(cause);
-      await logEvent(env, "warning", `Оценка автоулучшений не выполнена: ${message}`.slice(0, 500), null);
-    }
-    // Automatic strategy review: checks its own 10-closed/3-losing/24h gates
-    // and only calls the AI when a bot is actually due. It runs in the same
-    // invocation as the cycle, so leave enough of the 50-request budget for
-    // the analysis, Telegram card and exits of the next tick.
-    if (subrequestBudgetLeft() >= 12) {
-      try {
-        const improved = await runAutoImprovements(env);
-        for (const improvement of improved.created) {
-          await sendImprovementProposal(env, improvement);
-        }
-      } catch (cause) {
-        const message = cause instanceof Error ? cause.message : String(cause);
-        await logEvent(env, "warning", `Автоулучшение стратегий не выполнено: ${message}`.slice(0, 500), null);
-      }
-    }
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     await logEvent(env, "error", `Цикл по расписанию упал: ${message}`.slice(0, 2000), null);
@@ -2869,19 +2908,19 @@ const CYCLE_LOCK_KEY = "cycle_lock";
 const CYCLE_LOCK_STALE_MS = 2 * 60_000;
 
 /** One writer wins: the UPDATE only fires when the stored lock is stale. */
-async function acquireCycleLock(env: Env, now: number): Promise<boolean> {
+async function acquireLock(env: Env, key: string, now: number, staleMs: number): Promise<boolean> {
   const updated = await env.DB.prepare(
     `UPDATE settings SET value = ?, updated_at = CURRENT_TIMESTAMP
       WHERE key = ? AND CAST(value AS INTEGER) < ?`,
   )
-    .bind(String(now), CYCLE_LOCK_KEY, now - CYCLE_LOCK_STALE_MS)
+    .bind(String(now), key, now - staleMs)
     .run();
   if (Number(updated.meta?.changes ?? 0) > 0) return true;
   const existing = await env.DB.prepare("SELECT value FROM settings WHERE key = ?")
-    .bind(CYCLE_LOCK_KEY)
+    .bind(key)
     .first<{ value: string }>();
   if (existing) return false;
-  await setSetting(env.DB, CYCLE_LOCK_KEY, String(now));
+  await setSetting(env.DB, key, String(now));
   return true;
 }
 

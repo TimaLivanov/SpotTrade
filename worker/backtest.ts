@@ -24,7 +24,7 @@ import type { Candle, Env } from "./types";
  *  - position size = min(risk-based, maxPositionQuotePct) of current equity.
  */
 
-import { FEE_PCT_PER_SIDE, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+import { FEE_PCT_PER_SIDE, ROUND_TRIP_COST_PCT, SLIPPAGE_PCT_PER_SIDE } from "./costs";
 
 export const BACKTEST_FEE_PCT = FEE_PCT_PER_SIDE;
 export const BACKTEST_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
@@ -130,12 +130,16 @@ function sizeLikeLive(
   openCount: number,
   state: { peak: number; consecutiveLosses: number; dailyLoss: number; dayKey: string },
   barTs: number,
+  openRisk = 0,
 ): number {
   const risk = config.risk;
   const stopDistance = Math.abs(entry - stop) || entry * 0.02;
+  // Mirror risk.ts: the hard stop pays round-trip fees/slippage, so size from
+  // the all-in loss per unit to keep a stop-out inside 1R net.
+  const costRate = ROUND_TRIP_COST_PCT / 100;
+  const riskPerUnit = stopDistance + entry * costRate;
   const maxCost = (equity * (risk.maxPositionQuotePct || 20)) / 100;
-  const maxSlots = maxCost > 0 ? Math.max(1, Math.floor(equity / maxCost + 1e-9)) : risk.maxOpenTrades;
-  if (openCount >= maxSlots) return 0;
+  void openCount;
   const regimeFactor = Number.isFinite(sizeFactor) ? Math.max(0, Math.min(1, sizeFactor)) : 1;
   if (regimeFactor <= 0) return 0;
 
@@ -162,12 +166,18 @@ function sizeLikeLive(
   const lossLimit = (equity * risk.dailyLossLimitPct) / 100;
   if (state.dailyLoss >= lossLimit) return 0;
 
-  const base = Math.min((equity * (risk.riskPerTradePct || 1)) / 100 / stopDistance * entry, maxCost) * factor;
+  const base = Math.min((equity * (risk.riskPerTradePct || 1)) / 100 / riskPerUnit * entry, maxCost) * factor;
   const minQuote = Math.max(Number(risk.minPositionQuote ?? 25), maxCost * (Number(risk.minPositionSharePct ?? 25) / 100));
   if (base < minQuote) return 0;
   // Dry-run free balance = equity - locked cost of open positions.
   const available = Math.max(0, equity - openCost);
   if (available < base) return 0;
+  // Mirror the account-wide portfolio caps from risk.ts.
+  const newRisk = base * (stopDistance / entry + costRate);
+  const maxTotalRiskPct = Number(risk.maxTotalRiskPct ?? 0);
+  if (maxTotalRiskPct > 0 && openRisk + newRisk > (equity * maxTotalRiskPct) / 100 + 1e-9) return 0;
+  const maxTotalExposurePct = Number(risk.maxTotalExposurePct ?? 0);
+  if (maxTotalExposurePct > 0 && openCost + base > (equity * maxTotalExposurePct) / 100 + 1e-9) return 0;
   return base;
 }
 
@@ -1032,6 +1042,16 @@ export async function backtestPortfolio(
       const levels = adaptive
         ? { stop_loss: Number(signal.stop_loss), take_profit: Number(signal.take_profit) }
         : await protectiveLevels(window, config, entry, {}, options.env, st.symbol);
+      // Account-wide open risk for the portfolio heat cap (same formula as risk.ts).
+      let openRisk = 0;
+      for (const other of states) {
+        if (!other.pos) continue;
+        const p = other.pos;
+        const dist = p.stop_loss > 0 && p.stop_loss < p.entry_price
+          ? (p.entry_price - p.stop_loss) / p.entry_price
+          : 0.02;
+        openRisk += p.cost * (dist + ROUND_TRIP_COST_PCT / 100);
+      }
       const cost = sizeLikeLive(
         equity,
         entry,
@@ -1042,6 +1062,7 @@ export async function backtestPortfolio(
         openCount,
         riskState,
         bar.ts,
+        openRisk,
       );
       if (cost >= 5 && levels.stop_loss > 0 && levels.stop_loss < entry) {
         openCount += 1;

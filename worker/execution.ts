@@ -259,7 +259,7 @@ export async function executeBuy(
     // was closed seconds later at 0 PnL. highest_price is stale for the same
     // reason and would distort the trailing-from-peak level.
     await env.DB.prepare(
-      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_fee_pct = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, exit_config = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+      "UPDATE positions SET bot_id = ?, amount = ?, avg_price = ?, stop_loss = ?, take_profit = ?, trailing_stop = ?, size_factor = ?, entry_fee_pct = ?, profile_style = ?, entry_trade_id = ?, partial_exit_done = 0, highest_price = NULL, lowest_price = NULL, break_level = ?, break_below = 0, break_alerted = 0, exit_config = ?, status = 'open', opened_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
     )
       .bind(bot.id, amount, price, breakout ? breakout.emergencyStop : signal.stop_loss, signal.take_profit, trailing, sizeFactor, entryFeePct, profileStyle ?? null, entryTradeId, breakout?.level ?? null, JSON.stringify(config), existing.id)
       .run();
@@ -329,9 +329,24 @@ export async function executeSell(
   const grossPnl = (price - position.avg_price) * amount;
   const pnl = grossPnl - fee;
   const netPnl = pnl - entryFee;
+  // MFE/MAE diagnostics: the position row tracks the highest/lowest price seen
+  // since entry (engine updates them each cycle); store them on every exit leg
+  // as % from the average entry so post-exit analysis needs no external replay.
+  const extremes = await env.DB.prepare(
+    "SELECT avg_price, highest_price, lowest_price FROM positions WHERE id = ?",
+  )
+    .bind(position.id)
+    .first<{ avg_price: number | null; highest_price: number | null; lowest_price: number | null }>();
+  const avgEntry = Number(extremes?.avg_price ?? position.avg_price) || 0;
+  const mfePct = avgEntry > 0 && extremes?.highest_price != null
+    ? Math.round(((extremes.highest_price - avgEntry) / avgEntry) * 100 * 1000) / 1000
+    : null;
+  const maePct = avgEntry > 0 && extremes?.lowest_price != null
+    ? Math.round(((extremes.lowest_price - avgEntry) / avgEntry) * 100 * 1000) / 1000
+    : null;
   const result = await env.DB.prepare(
-    `INSERT INTO trades (bot_id, exchange_account_id, symbol, side, amount, price, status, exchange, order_id, cost, fee, mode, reason, pnl, entry_trade_id, entry_fee, net_pnl, closed_at)
-     VALUES (?, ?, ?, 'sell', ?, ?, 'filled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) RETURNING id`,
+    `INSERT INTO trades (bot_id, exchange_account_id, symbol, side, amount, price, status, exchange, order_id, cost, fee, mode, reason, pnl, entry_trade_id, entry_fee, net_pnl, mfe_pct, mae_pct, closed_at)
+     VALUES (?, ?, ?, 'sell', ?, ?, 'filled', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP) RETURNING id`,
   )
     .bind(
       botIdOverride === undefined ? bot.id : botIdOverride,
@@ -349,6 +364,8 @@ export async function executeSell(
       entry?.id ?? null,
       entryFee,
       netPnl,
+      mfePct,
+      maePct,
     )
     .first<{ id: number }>();
 

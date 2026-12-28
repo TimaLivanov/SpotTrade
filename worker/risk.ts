@@ -2,7 +2,7 @@ import type { Env, StrategyConfig, TradeSignal } from "./types";
 import { fetchBalance } from "./exchanges";
 import type { ExchangeAccount } from "./types";
 import { tradingEnabled } from "./db";
-import { ROUND_TRIP_FEE_PCT } from "./costs";
+import { ROUND_TRIP_COST_PCT, ROUND_TRIP_FEE_PCT } from "./costs";
 
 export interface RiskDecision {
   approved: boolean;
@@ -257,13 +257,17 @@ export async function evaluateRisk(
 
   // Open positions already lock part of the deposit. Count them once for both
   // modes: slots and free balance are derived from the account, not per bot.
+  // openRisk mirrors the stop-loss exposure of the open book so a cluster of
+  // correlated positions cannot stack unbounded risk on the shared account.
   const openRow = await env.DB.prepare(
-    "SELECT COUNT(*) AS n, COALESCE(SUM(amount * avg_price), 0) AS cost FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
+    "SELECT COALESCE(SUM(amount * avg_price), 0) AS cost, " +
+      "COALESCE(SUM(CASE WHEN stop_loss > 0 AND stop_loss < avg_price THEN amount * (avg_price - stop_loss) ELSE amount * avg_price * 0.02 END), 0) AS risk " +
+      "FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
   )
     .bind(account.id)
-    .first<{ n: number; cost: number }>();
-  const openCount = Number(openRow?.n || 0);
+    .first<{ cost: number; risk: number }>();
   const openCost = Number(openRow?.cost || 0);
+  const openRisk = Number(openRow?.risk || 0);
 
   // Dry-run balance is virtual equity (nothing is deducted on buy), so free
   // balance = equity - locked. Live fetchBalance returns free quote currency;
@@ -277,8 +281,12 @@ export async function evaluateRisk(
     available = balance;
   }
 
+  // The hard stop costs fees and slippage on the way out too: size from the
+  // stop distance plus the round-trip cost so a stop-out is at most 1R net.
+  const costRate = ROUND_TRIP_COST_PCT / 100;
+  const riskPerUnit = stopDistance + signal.entry * costRate;
   const riskAmount = (equity * risk.riskPerTradePct) / 100;
-  const qtyByRisk = riskAmount / stopDistance;
+  const qtyByRisk = riskAmount / riskPerUnit;
   const costByRisk = qtyByRisk * signal.entry;
   const maxCost = (equity * risk.maxPositionQuotePct) / 100;
 
@@ -292,19 +300,6 @@ export async function evaluateRisk(
       dryRun,
     };
   }
-  // Money cap on simultaneous positions: at 20 % of equity there are 5 slots.
-  // When they are all filled the next signal waits instead of opening a stub.
-  const maxSlots = maxCost > 0 ? Math.max(1, Math.floor(equity / maxCost + 1e-9)) : risk.maxOpenTrades;
-  if (openCount >= maxSlots) {
-    return {
-      approved: false,
-      reason: `Свободных слотов позиции нет (${openCount}/${maxSlots} занято по ${risk.maxPositionQuotePct} % баланса)`,
-      quoteAmount: 0,
-      balance: equity,
-      dryRun,
-    };
-  }
-
   // Dynamic risk: drawdown / losing streak / news lower the size; extreme
   // volatility (wide stop vs price) adds another discount. Nothing here can
   // exceed the configured base risk, except the small confirmed-growth boost.
@@ -351,6 +346,37 @@ export async function evaluateRisk(
       balance: equity,
       dryRun,
     };
+  }
+
+  // Portfolio heat / exposure caps: applied before the order so correlated
+  // positions on the same exchange account cannot stack to 100 % of equity.
+  // 0 = disabled, and only strategies that opt in (clone configs) are limited.
+  const newRisk = base * (stopDistance / signal.entry + costRate);
+  const maxTotalRiskPct = Number(risk.maxTotalRiskPct ?? 0);
+  if (maxTotalRiskPct > 0) {
+    const riskLimit = (equity * maxTotalRiskPct) / 100;
+    if (openRisk + newRisk > riskLimit + 1e-9) {
+      return {
+        approved: false,
+        reason: `Портфельный лимит риска: открытый ${openRisk.toFixed(2)} + новый ${newRisk.toFixed(2)} > ${riskLimit.toFixed(2)} ${risk.quote} (${maxTotalRiskPct}% капитала)`,
+        quoteAmount: 0,
+        balance: equity,
+        dryRun,
+      };
+    }
+  }
+  const maxTotalExposurePct = Number(risk.maxTotalExposurePct ?? 0);
+  if (maxTotalExposurePct > 0) {
+    const exposureLimit = (equity * maxTotalExposurePct) / 100;
+    if (openCost + base > exposureLimit + 1e-9) {
+      return {
+        approved: false,
+        reason: `Портфельный лимит экспозиции: открыто ${openCost.toFixed(2)} + новый ${base.toFixed(2)} > ${exposureLimit.toFixed(2)} ${risk.quote} (${maxTotalExposurePct}% капитала)`,
+        quoteAmount: 0,
+        balance: equity,
+        dryRun,
+      };
+    }
   }
 
   const quoteAmount = base;

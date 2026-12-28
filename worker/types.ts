@@ -6,6 +6,10 @@ export interface Env {
   GROQ_API_KEY: string;
   GROQ_MODEL: string;
   GROQ_FALLBACK_MODELS?: string;
+  ROUTERAI_API_KEY?: string;
+  ROUTERAI_BASE_URL?: string;
+  ROUTERAI_MODEL?: string;
+  ROUTERAI_REASONING?: string;
   TELEGRAM_BOT_TOKEN: string;
   ENCRYPTION_KEY: string;
   ALLOWED_EXCHANGES: string;
@@ -134,6 +138,14 @@ export interface StrategyConfig {
     dynamicRisk: boolean;
     /** Ceiling for the positive part of the dynamic multiplier (1 = no boost). */
     maxRiskMultiplier: number;
+    /**
+     * Account-wide portfolio heat cap: open stop-risk + new trade risk, % of
+     * equity. 0 = off (kept as the default so existing strategies are unchanged
+     * until they opt in).
+     */
+    maxTotalRiskPct: number;
+    /** Account-wide exposure cap: open cost + new position cost, % of equity. 0 = off. */
+    maxTotalExposurePct: number;
   };
   /** Market-level entry filter: BTC regime, liquidity, volatility corridor. */
   marketFilter: MarketFilterConfig;
@@ -332,6 +344,8 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     minEdgeFeeMult: 5,
     dynamicRisk: true,
     maxRiskMultiplier: 1.2,
+    maxTotalRiskPct: 0,
+    maxTotalExposurePct: 0,
   },
   marketFilter: {
     enabled: true,

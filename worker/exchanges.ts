@@ -652,6 +652,7 @@ export async function fetchCandles(
   symbol: string,
   timeframe = "1h",
   limit = 200,
+  reserve = 0,
 ): Promise<Candle[]> {
   const canonical = toCanonicalSymbol(symbol);
   // Shared short-lived cache: several bots usually watch the same pairs, and the
@@ -682,10 +683,14 @@ export async function fetchCandles(
   // invocation is spent, cached bars are still served and only a real miss
   // fails. Checking the budget before the cache (as the engine used to do) made
   // BTC's daily bars "disappear" simply because they were queued last.
-  if (subrequestBudgetLeft() < 1) {
+  if (subrequestBudgetLeft() - reserve < 1) {
     const fallback = cached ?? (stored && stored.data.length ? stored : null);
     if (fallback && Date.now() - fallback.at < STALE_CANDLES_MS) return fallback.data.slice(-limit);
-    throw new Error("исчерпан лимит внешних запросов Cloudflare на этот цикл");
+    throw new Error(
+      reserve > 0
+        ? "обновление отложено: резерв бюджета на ботов и позиции"
+        : "исчерпан лимит внешних запросов Cloudflare на этот цикл",
+    );
   }
   try {
     const { source, value } = await fromDataSource(
