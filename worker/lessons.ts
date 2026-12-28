@@ -834,10 +834,11 @@ export const MIN_REVIEW_TRADES = 10;
  * (openai/gpt-oss-20b) has an 8000 TPM limit that counts prompt + max_tokens;
  * with the Russian system prompt and ~1400 max_tokens, a payload above ~9000
  * chars overflows it ("Request too large ... Limit 8000"). RouterAI's GLM-5.3
- * has a much larger context, so the primary call gets a bigger budget.
+ * gets a bit more (enough for 10–15 compact losing-trade contexts while
+ * staying inside both providers' token limits and RouterAI's 20 s timeout).
  */
 export const MAX_REVIEW_PAYLOAD_CHARS = 9000;
-export const MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI = 32000;
+export const MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI = 12000;
 
 /**
  * Shrink a bot review payload to fit the model budget. Ordered by how little
