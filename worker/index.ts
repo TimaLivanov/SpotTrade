@@ -82,6 +82,7 @@ import {
 } from "./telegram";
 import { runGlmSignalReview, glmReviewStats } from "./glmReview";
 import { shadowTradeStats } from "./shadow";
+import { executionStats } from "./executionStats";
 import { checkGlmBudget, glmBudgetState } from "./glmBudget";
 import {
   applyImprovementSwitch,
@@ -1555,6 +1556,10 @@ export default {
 
       // Shadow trades: virtual positions opened from rejected signals, with
       // stop/take and net PnL — shows whether rejections cost profit or saved loss.
+      if (path === "/api/v1/execution/stats" && method === "GET") {
+        return json(await executionStats(env));
+      }
+
       if (path === "/api/v1/shadow-trades" && method === "GET") {
         const [stats, { results }] = await Promise.all([
           shadowTradeStats(env),
@@ -2010,15 +2015,15 @@ export default {
         const open = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open'").first<{ total: number }>();
         if ((open?.total ?? 0) > 0) return error("Нельзя сбросить статистику при открытых позициях", 409);
         const before: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews", "shadow_trades"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews", "shadow_trades", "order_executions"]) {
           const row = await env.DB.prepare(`SELECT COUNT(*) AS total FROM ${table}`).first<{ total: number }>().catch(() => ({ total: 0 }));
           before[table] = Number(row?.total || 0);
         }
-        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "glm_signal_reviews", "shadow_trades", "signals", "events", "positions", "trades", "learning_journal"]) {
+        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "glm_signal_reviews", "shadow_trades", "order_executions", "signals", "events", "positions", "trades", "learning_journal"]) {
           await env.DB.prepare(`DELETE FROM ${table}`).run().catch(() => undefined);
         }
         const removed: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews", "shadow_trades"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews", "shadow_trades", "order_executions"]) {
           removed[table] = before[table] || 0;
         }
         await setSetting(env.DB, "reset_trade_id", "0");

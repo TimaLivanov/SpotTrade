@@ -809,21 +809,27 @@ export function manageAdaptive(
   const doubleExit = config.exit.doubleExit as typeof config.exit.doubleExit & { partialTakeAtrMult?: number };
   const partialEnabled = doubleExit?.enabled !== false;
   const partialTakeMult = Number(doubleExit?.partialTakeAtrMult) > 0 ? Number(doubleExit.partialTakeAtrMult) : 1;
+  // After the partial exit the runner uses its own tighter ATR multiplier
+  // (default 2.2×) and trails from the peak HIGH, so a strong pump is kept
+  // while a pullback gives back far less than the pre-partial 3.5× trail.
+  const partialTrailMult = Number(p.partialTrailMult) > 0 ? Number(p.partialTrailMult) : 2.2;
   const rawPartial = Number(config.exit.doubleExit?.partialExitRatio);
   const partialRatio = Number.isFinite(rawPartial) && rawPartial > 0 && rawPartial < 1 ? rawPartial : 0.8;
   const partialPct = Math.round(partialRatio * 100);
   // Actual entry fee when known; otherwise the standard cost model.
   const breakEvenPct = breakevenCostPct(position.entry_fee_pct ?? null);
-  if (partialEnabled && !partialDone && atr4h && atr4h > 0 && price >= entry + partialTakeMult * atr4h) {
-    const newTrailing = highest ? roundPrice(highest - p.atrMult * atr4h) : roundPrice(entry - p.atrMult * atr4h);
+  const partialTarget = atr4h && atr4h > 0 ? roundPrice(entry + partialTakeMult * atr4h) : 0;
+  if (partialEnabled && !partialDone && partialTarget > 0 && price >= partialTarget) {
+    const newTrailing = highest ? roundPrice(highest - partialTrailMult * atr4h) : roundPrice(entry - partialTrailMult * atr4h);
     // Break-even after commissions/slippage, not raw entry: otherwise the
     // runner closing at entry still loses the round-trip cost.
     const breakEvenStop = roundPrice(entry * (1 + breakEvenPct / 100));
     return {
       exit: {
         exit: true,
-        reason: `Частичный выход ${partialPct}%: цена +${partialTakeMult}×ATR (${roundPrice(entry + partialTakeMult * atr4h)})`,
-        price,
+        reason: `Частичный выход ${partialPct}%: цена +${partialTakeMult}×ATR (${partialTarget})`,
+        // Limit take-profit at the target level (maker fill, no taker slippage).
+        price: partialTarget,
         kind: "target",
         partial_exit_ratio: partialRatio,
       },
@@ -916,8 +922,9 @@ export function manageAdaptive(
         if (atr !== null && atr > 0) {
           let candidate: number;
           if (partialDone && highest) {
-            // После частичного выхода — трейлинг от пика цены.
-            candidate = roundPrice(highest - p.atrMult * atr);
+            // После частичного выхода — трейлинг от максимума (high) с более
+            // узким множителем partialTrailMult (по умолчанию 2.2×ATR).
+            candidate = roundPrice(highest - partialTrailMult * atr);
           } else {
             candidate = h4Completed[k].close - p.atrMult * atr;
           }

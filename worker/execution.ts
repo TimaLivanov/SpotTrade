@@ -1,9 +1,10 @@
 import { isAdaptiveEngine } from "./profiles";
 import { logEvent } from "./db";
-import { fetchPrice, limitBuyBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
+import { fetchPrice, limitBuyBybit, limitSellBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
 import { protectiveLevels } from "./exits";
 import { notify, sellMessage } from "./notify";
 import { FEE_PCT_PER_SIDE, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+import { recordExecution } from "./executionStats";
 import type { Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 
 interface BotRef {
@@ -106,12 +107,20 @@ export async function executeBuy(
   const takeProfit = Number(signal.take_profit);
   const stopOk = stopLoss > 0 && stopLoss < price;
   const targetOk = takeProfit > price;
-  if (!stopOk || !targetOk) {
+  // AdaptiveTrend with fixedTarget=false deliberately has NO fixed target:
+  // the trailing stop (and the partial exit) manage the exit. Do not inject
+  // the old +4 % fallback here — it capped every pump and diverged from the
+  // backtest, which passes take_profit=null through unchanged.
+  const targetDisabled =
+    adaptive &&
+    (config.indicators.adaptive as { fixedTarget?: boolean }).fixedTarget === false &&
+    !targetOk;
+  if (!stopOk || (!targetOk && !targetDisabled)) {
     const levels = await protectiveLevels([], config, price, {}, env);
     signal = {
       ...signal,
       stop_loss: stopOk ? signal.stop_loss : levels.stop_loss,
-      take_profit: targetOk ? signal.take_profit : levels.take_profit,
+      take_profit: targetDisabled ? null : targetOk ? signal.take_profit : levels.take_profit,
     };
   }
 
@@ -146,6 +155,18 @@ export async function executeBuy(
     const maker = config.execution.entryOrder !== "market" && account.exchange === "bybit" && subrequestBudgetLeft() >= 5;
     let order = maker ? await limitBuyBybit(account, env, symbol, quoteAmount) : null;
     if (maker && !order) {
+      await recordExecution(env, {
+        bot_id: bot.id,
+        exchange_account_id: account.id,
+        symbol,
+        side: "buy",
+        purpose: "entry",
+        order_type: "limit",
+        mode: "live",
+        status: "unfilled",
+        requested_quote: quoteAmount,
+        reason: "лимитная заявка не исполнилась",
+      });
       await logEvent(env, "info", `Лимитка ${symbol} не исполнилась — вход пропущен (maker)`, bot.id);
       return {
         tradeId: 0,
@@ -155,6 +176,25 @@ export async function executeBuy(
         skipped: true,
         reason: "Лимитная заявка (maker) не исполнилась за отведённое время",
       };
+    }
+    if (maker && order) {
+      const requestedQty = order.raw?.qty != null ? Number(order.raw.qty) : order.amount;
+      await recordExecution(env, {
+        bot_id: bot.id,
+        exchange_account_id: account.id,
+        symbol,
+        side: "buy",
+        purpose: "entry",
+        order_type: "limit",
+        mode: "live",
+        status: requestedQty > 0 && order.amount < requestedQty * 0.999 ? "partial" : "filled",
+        requested_quote: quoteAmount,
+        filled_quote: order.cost || order.amount * order.price,
+        limit_price: order.raw?.price != null ? Number(order.raw.price) : order.price,
+        fill_price: order.price,
+        fee: order.fee,
+        order_id: order.id,
+      });
     }
     if (!order) order = await marketBuyQuote(account, env, symbol, quoteAmount);
     price = order.price || price;
@@ -185,6 +225,22 @@ export async function executeBuy(
       amount = quoteAmount / price;
       cost = quoteAmount;
       fee = quoteAmount * (DRY_RUN_FEE_PCT / 100);
+      await recordExecution(env, {
+        bot_id: bot.id,
+        exchange_account_id: account.id,
+        symbol,
+        side: "buy",
+        purpose: "entry",
+        order_type: "limit",
+        mode: "dry",
+        status: "filled",
+        requested_quote: quoteAmount,
+        filled_quote: cost,
+        limit_price: signal.entry,
+        fill_price: price,
+        fee,
+        order_id: orderId,
+      });
     } else {
       // Conservative taker path: worse buy price + taker fee.
       price = signal.entry * (1 + DRY_RUN_SLIPPAGE_PCT / 100);
@@ -297,29 +353,143 @@ export async function executeSell(
   botIdOverride?: number | null,
   /** Partial exit ratio (0-1) for double exit functionality */
   partialExitRatio?: number,
+  /** Exit metadata: kind ("target" enables limit TP) and order preference. */
+  opts?: { exitKind?: string; takeProfitOrder?: "limit" | "market" },
 ): Promise<{ tradeId: number; price: number; pnl: number; netPnl: number }> {
   const symbol = position.symbol;
   let price = fillPrice && fillPrice > 0 ? fillPrice : await fetchPrice(account.exchange, symbol);
-  
+  const requestedAmount = (() => {
+    if (partialExitRatio && partialExitRatio > 0 && partialExitRatio < 1) {
+      return position.amount * partialExitRatio;
+    }
+    return position.amount;
+  })();
+
+  // Take-profit exits (full target and the partial target of doubleExit) use
+  // a limit sell at the target level so the bot pays maker fees and avoids
+  // taker slippage. If the limit does not fill in the poll window, the sell
+  // falls back to a market order so the exit is never lost.
+  const isTargetExit = opts?.exitKind
+    ? opts.exitKind === "target"
+    : /^(Тейк-профит|Частичный выход)/.test(reason);
+  const tpLimit = isTargetExit && opts?.takeProfitOrder !== "market";
+
   // Calculate amount to sell
-  let amount = position.amount;
-  if (partialExitRatio && partialExitRatio > 0 && partialExitRatio < 1) {
-    // Partial exit - sell only a portion of the position
-    amount = position.amount * partialExitRatio;
-  }
-  
+  let amount = requestedAmount;
   let fee = 0;
   let orderId = `dry-${crypto.randomUUID().slice(0, 8)}`;
 
   if (!dryRun) {
-    const order = await marketSellBase(account, env, symbol, amount);
+    let order: Awaited<ReturnType<typeof marketSellBase>> | null = null;
+    if (tpLimit && account.exchange === "bybit" && subrequestBudgetLeft() >= 6) {
+      const limitPrice = price;
+      const requestedQuote = amount * limitPrice;
+      try {
+        order = await limitSellBybit(account, env, symbol, amount, limitPrice);
+        if (order) {
+          const partial = order.amount < amount * 0.999;
+          await recordExecution(env, {
+            bot_id: botIdOverride === undefined ? bot.id : botIdOverride,
+            exchange_account_id: account.id,
+            symbol,
+            side: "sell",
+            purpose: "take_profit",
+            order_type: "limit",
+            mode: "live",
+            status: partial ? "partial" : "filled",
+            requested_quote: requestedQuote,
+            filled_quote: order.cost || order.amount * order.price,
+            limit_price: limitPrice,
+            fill_price: order.price,
+            fee: order.fee,
+            order_id: order.id,
+            reason,
+          });
+        } else {
+          await recordExecution(env, {
+            bot_id: botIdOverride === undefined ? bot.id : botIdOverride,
+            exchange_account_id: account.id,
+            symbol,
+            side: "sell",
+            purpose: "take_profit",
+            order_type: "limit",
+            mode: "live",
+            status: "unfilled",
+            requested_quote: requestedQuote,
+            limit_price: limitPrice,
+            reason,
+          });
+        }
+      } catch (error) {
+        await recordExecution(env, {
+          bot_id: botIdOverride === undefined ? bot.id : botIdOverride,
+          exchange_account_id: account.id,
+          symbol,
+          side: "sell",
+          purpose: "take_profit",
+          order_type: "limit",
+          mode: "live",
+          status: "error",
+          requested_quote: requestedQuote,
+          limit_price: limitPrice,
+          reason: error instanceof Error ? error.message : String(error),
+        });
+        order = null;
+      }
+      if (!order) {
+        order = await marketSellBase(account, env, symbol, amount);
+        await recordExecution(env, {
+          bot_id: botIdOverride === undefined ? bot.id : botIdOverride,
+          exchange_account_id: account.id,
+          symbol,
+          side: "sell",
+          purpose: "take_profit_fallback",
+          order_type: "market",
+          mode: "live",
+          status: "filled",
+          requested_quote: requestedQuote,
+          filled_quote: order.cost || order.amount * order.price,
+          fill_price: order.price,
+          fee: order.fee,
+          order_id: order.id,
+          reason: "фолбэк после неисполненной лимитки тейка",
+        });
+      }
+    } else {
+      order = await marketSellBase(account, env, symbol, amount);
+    }
     price = order.price || price;
     amount = order.amount || amount;
     fee = order.fee || amount * price * (DRY_RUN_FEE_PCT / 100);
     orderId = order.id;
   } else {
-    price = price * (1 - DRY_RUN_SLIPPAGE_PCT / 100);
-    fee = amount * price * (DRY_RUN_FEE_PCT / 100);
+    if (tpLimit) {
+      // Demo limit take-profit: fills at the target level with maker fee and
+      // no taker slippage.
+      fee = amount * price * (DRY_RUN_FEE_PCT / 100);
+    } else {
+      price = price * (1 - DRY_RUN_SLIPPAGE_PCT / 100);
+      fee = amount * price * (DRY_RUN_FEE_PCT / 100);
+    }
+    if (tpLimit) {
+      await recordExecution(env, {
+        bot_id: botIdOverride === undefined ? bot.id : botIdOverride,
+        exchange_account_id: account.id,
+        symbol,
+        side: "sell",
+        purpose: "take_profit",
+        order_type: "limit",
+        mode: "dry",
+        status: "filled",
+        requested_quote: amount * price,
+        filled_quote: amount * price,
+        limit_price: price,
+        fill_price: price,
+        fee,
+        order_id: orderId,
+        reason,
+      });
+    }
   }
 
   const entryBotId = botIdOverride === undefined ? bot.id : botIdOverride;

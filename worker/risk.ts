@@ -2,7 +2,7 @@ import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import { fetchBalance, toCanonicalSymbol } from "./exchanges";
 import type { ExchangeAccount } from "./types";
 import { tradingEnabled } from "./db";
-import { ROUND_TRIP_COST_PCT, ROUND_TRIP_FEE_PCT } from "./costs";
+import { ROUND_TRIP_COST_PCT } from "./costs";
 import { baseAsset, checkCorrelation, correlationGroup, isKnownGroup } from "./correlation";
 
 export interface RiskDecision {
@@ -308,13 +308,26 @@ export async function evaluateRisk(
   // no edge after commission. The multiplier is configurable; 0 disables it.
   const minEdgeMult = Number(risk.minEdgeFeeMult ?? 5);
   const target = Number(signal.take_profit);
-  if (minEdgeMult > 0 && target > 0) {
-    const targetMovePct = ((target - signal.entry) / signal.entry) * 100;
-    const minEdgePct = ROUND_TRIP_FEE_PCT * minEdgeMult;
+  let targetMovePct = target > 0 ? ((target - signal.entry) / signal.entry) * 100 : 0;
+  // AdaptiveTrend with fixedTarget=false has no fixed target: the first
+  // profit level is the partial exit at +partialTakeAtrMult×ATR (when
+  // doubleExit is enabled). Use it for the cost gate as well.
+  if (!(targetMovePct > 0) && config.kind === "adaptive") {
+    const atr4h = Number((signal.features as { atr4h?: number } | undefined)?.atr4h);
+    const de = config.exit.doubleExit;
+    if (de?.enabled !== false && atr4h > 0) {
+      const mult = Number(de.partialTakeAtrMult) > 0 ? Number(de.partialTakeAtrMult) : 1;
+      targetMovePct = ((mult * atr4h) / signal.entry) * 100;
+    }
+  }
+  if (minEdgeMult > 0 && targetMovePct > 0) {
+    // Full round-trip cost (fees + slippage on both sides), not just fees:
+    // a target that barely covers commissions still loses after execution.
+    const minEdgePct = ROUND_TRIP_COST_PCT * minEdgeMult;
     if (targetMovePct < minEdgePct) {
       return {
         approved: false,
-        reason: `Цель ${targetMovePct.toFixed(2)}% ниже минимума ${minEdgePct.toFixed(2)}% (комиссии ×${minEdgeMult})`,
+        reason: `Цель ${targetMovePct.toFixed(2)}% ниже минимума ${minEdgePct.toFixed(2)}% (комиссии и проскальзывание ×${minEdgeMult})`,
         quoteAmount: 0,
         balance,
         dryRun,

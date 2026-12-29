@@ -172,6 +172,13 @@ export interface StrategyConfig {
      * pay taker slippage; both pay the recorded commission.
      */
     entryOrder: "market" | "limit";
+    /**
+     * Take-profit exits: "limit" places a maker limit at the target level and
+     * falls back to a market sell only if it does not fill; "market" keeps the
+     * old taker behaviour. Demo models the limit at the target price with no
+     * slippage and the maker fee.
+     */
+    takeProfitOrder: "market" | "limit";
   };
 }
 
@@ -231,6 +238,8 @@ export interface AdaptiveConfig {
   momentumExit: number;
   /** Fixed backstop target at entry (true by default); false = trailing-stop-only exit. */
   fixedTarget?: boolean;
+  /** Trailing ATR multiplier for the runner after the partial exit (default 2.2). */
+  partialTrailMult?: number;
 }
 
 export interface Candle {
@@ -311,6 +320,7 @@ export const DEFAULT_ADAPTIVE: AdaptiveConfig = {
   cooldownStopBars: 0,
   entryEma: "off",
   fixedTarget: true,
+  partialTrailMult: 2.2,
 };
 
 export const DEFAULT_CONFIG: StrategyConfig = {
@@ -382,7 +392,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     minCoinReturn30dPct: -10,
   },
   ai: { enabled: true, confirm: true, minConfidence: 0.6 },
-  execution: { mode: "dry", entryOrder: "limit" },
+  execution: { mode: "dry", entryOrder: "limit", takeProfitOrder: "limit" },
 };
 
 export function mergeConfig(raw: unknown): StrategyConfig {

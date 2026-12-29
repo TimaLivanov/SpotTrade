@@ -33,6 +33,22 @@ export interface CycleResult {
   errors: string[];
 }
 
+/**
+ * Highest price seen since entry: the persisted peak plus the highs of fresh
+ * 1h bars after entry (and the current price). Used for the post-partial
+ * trailing stop, which trails from the peak HIGH rather than the last close.
+ */
+function peakHighSinceEntry(base: number | null, window: Candle[], price: number, openedAt?: string | null): number {
+  let peak = base != null && Number.isFinite(Number(base)) ? Number(base) : 0;
+  const entryMs = openedAt ? Date.parse(String(openedAt).replace(" ", "T") + "Z") : NaN;
+  for (const bar of window) {
+    if (Number.isFinite(entryMs) && bar.ts <= entryMs) continue;
+    if (bar.high > peak) peak = bar.high;
+  }
+  if (price > peak) peak = price;
+  return peak > 0 ? peak : price;
+}
+
 const TIMEFRAME_MINUTES: Record<string, number> = {
   "1m": 1,
   "5m": 5,
@@ -293,6 +309,7 @@ async function runClassicPosition(
         step.exit.price,
         botIdOverride,
         step.partial.ratio,
+        { exitKind: step.exit.kind, takeProfitOrder: config.execution.takeProfitOrder },
       );
       await env.DB.prepare(
         "UPDATE positions SET partial_exit_done = 1, stop_loss = ?, trailing_stop = ?, highest_price = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
@@ -339,6 +356,8 @@ async function runClassicPosition(
       dryRun,
       step.exit.price,
       botIdOverride,
+      undefined,
+      { exitKind: step.exit.kind, takeProfitOrder: config.execution.takeProfitOrder },
     );
     return { traded: true, partial: false, exit: step.exit };
   } catch (error) {
@@ -886,11 +905,9 @@ async function runBot(
             result.trades += 1;
             continue;
           }
-          // Current price is part of the peak before the strategy runs, so a
-          // partial exit trails from the true high of the move, not yesterday's.
-          const newHighest = position.highest_price != null
-            ? Math.max(position.highest_price, price)
-            : price;
+          // Peak HIGH since entry is part of the state before the strategy
+          // runs, so a partial exit trails from the true high of the move.
+          const newHighest = peakHighSinceEntry(position.highest_price, window, price, position.opened_at);
           const step = manageAdaptive(completedH4(candles, true), window, exitConfig, { ...position, highest_price: newHighest }, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
           if (step.partial) {
@@ -906,6 +923,7 @@ async function runBot(
                 step.exit.price,
                 undefined,
                 step.partial.ratio,
+                { exitKind: step.exit.kind, takeProfitOrder: exitConfig.execution.takeProfitOrder },
               );
               result.trades += 1;
               await env.DB.prepare(
@@ -952,6 +970,9 @@ async function runBot(
                 step.exit.reason,
                 dryRun,
                 step.exit.price,
+                undefined,
+                undefined,
+                { exitKind: step.exit.kind, takeProfitOrder: exitConfig.execution.takeProfitOrder },
               );
               result.trades += 1;
             } catch (error) {
@@ -1470,10 +1491,8 @@ async function protectOpenPositions(
           .run();
         position.lowest_price = orphanLowest;
       }
-      // Current price is part of the peak before the strategy runs (see runBot).
-      const newHighest = position.highest_price != null
-        ? Math.max(position.highest_price, price)
-        : price;
+      // Peak HIGH since entry before the strategy runs (see runBot).
+      const newHighest = peakHighSinceEntry(position.highest_price, window, price, position.opened_at);
       const step = manageAdaptive(completedH4(candles, true), window, ownerExitConfig, { ...position, highest_price: newHighest }, { lastBarForming: true, levelChangedAt: position.updated_at, tickPrice: price });
 
       if (step.partial) {
@@ -1488,6 +1507,7 @@ async function protectOpenPositions(
             step.exit.price,
             position.bot_id ?? null,
             step.partial.ratio,
+            { exitKind: step.exit.kind, takeProfitOrder: ownerExitConfig.execution.takeProfitOrder },
           );
           result.trades += 1;
           await env.DB.prepare(
@@ -1532,6 +1552,8 @@ async function protectOpenPositions(
           dryRun,
           step.exit.price,
           position.bot_id ?? null,
+          undefined,
+          { exitKind: step.exit.kind, takeProfitOrder: ownerExitConfig.execution.takeProfitOrder },
         );
         result.trades += 1;
         await logEvent(

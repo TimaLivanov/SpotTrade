@@ -13,8 +13,12 @@ export const SLIPPAGE_PCT_PER_SIDE = 0.05;
 export const ROUND_TRIP_FEE_PCT = FEE_PCT_PER_SIDE * 2;
 /** Exit-side cost (fee + slippage) used when moving a stop to breakeven, %. */
 export const EXIT_COST_PCT = FEE_PCT_PER_SIDE + SLIPPAGE_PCT_PER_SIDE;
-/** Small buffer so a breakeven fill does not lose on rounding. */
-export const BREAKEVEN_BUFFER_PCT = 0.1;
+/**
+ * Breakeven stop is set at entry + entry fee + exit cost (0.25 % for a maker
+ * entry: 0.1 % in + 0.1 % out + 0.05 % slippage). Prices are rounded by
+ * roundPrice, so no extra buffer is added on top.
+ */
+export const BREAKEVEN_BUFFER_PCT = 0;
 /** Default entry cost when the actual entry fee is unknown (fee + slippage). */
 export const ENTRY_COST_PCT = FEE_PCT_PER_SIDE + SLIPPAGE_PCT_PER_SIDE;
 /** Round-trip cost (fee + slippage on both sides), %. */

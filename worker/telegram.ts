@@ -17,6 +17,7 @@ import { learningOverview } from "./learning";
 import { formatGlmBudget, glmBudgetState } from "./glmBudget";
 import { glmReviewStats, type GlmReviewStats } from "./glmReview";
 import { shadowTradeStats } from "./shadow";
+import { executionStats } from "./executionStats";
 import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
 export async function tgSend(
@@ -698,6 +699,12 @@ async function statusText(env: Env): Promise<string> {
   const signals = await env.DB.prepare("SELECT COUNT(*) AS n FROM signals").first<any>();
   const glm = await glmBudgetState(env).catch(() => null);
   const shadow = await shadowTradeStats(env).catch(() => null);
+  const exec = await executionStats(env).catch(() => null);
+  const execLine = exec && (exec.live_entry_attempts > 0 || exec.live_tp_limit_attempts > 0 || exec.dry_entry_attempts > 0)
+    ? `\nИсполнение: лимит-вход live ${exec.live_entry_fill_rate == null ? "—" : `${exec.live_entry_fill_rate}%`} (${exec.live_entry_attempts}), ` +
+      `тейк-лимит live ${exec.live_tp_limit_fill_rate == null ? "—" : `${exec.live_tp_limit_fill_rate}%`} (${exec.live_tp_limit_attempts}), ` +
+      `фолбэк в маркет: ${exec.live_tp_fallbacks}`
+    : "";
   const shadowLine =
     shadow && shadow.total
       ? `\nТеневые сделки (отклонённые сигналы): закрыто ${shadow.closed}, открыто ${shadow.open}, ` +
@@ -714,6 +721,7 @@ async function statusText(env: Env): Promise<string> {
     `Сигналов: ${signals?.n ?? 0}\n` +
     `Сделок: ${trades?.n ?? 0}, PnL: ${Number(trades?.pnl ?? 0).toFixed(2)} USDT` +
     shadowLine +
+    execLine +
     (glm ? `\n${escapeHtml(formatGlmBudget(glm))}` : "")
   );
 }

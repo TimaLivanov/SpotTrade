@@ -24,7 +24,7 @@ import type { Candle, Env } from "./types";
  *  - position size = min(risk-based, maxPositionQuotePct) of current equity.
  */
 
-import { FEE_PCT_PER_SIDE, ROUND_TRIP_COST_PCT, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+import { FEE_PCT_PER_SIDE, MAKER_FILL_PCT, ROUND_TRIP_COST_PCT, SLIPPAGE_PCT_PER_SIDE } from "./costs";
 
 export const BACKTEST_FEE_PCT = FEE_PCT_PER_SIDE;
 export const BACKTEST_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
@@ -105,6 +105,8 @@ export interface BacktestOptions {
   env?: Env;
   /** Profile bot (B): style of this coin, applied on top of the base config. */
   profileStyle?: CoinStyle | null;
+  /** Deterministic maker entry fill rate, % (default: 65 for limit entries, 0 otherwise). */
+  makerFillPct?: number;
 }
 
 const DAY_MS = 24 * 60 * 60_000;
@@ -232,9 +234,15 @@ export async function backtestSymbol(
   const startBalance = options.startBalance ?? 1000;
   const feePct = options.feePct ?? BACKTEST_FEE_PCT;
   const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
-  // Slippage is modelled as an extra cost on both the entry notional and the
-  // exit proceeds — equivalent to filling 0.05 % worse on each side.
-  const costPct = feePct + slippagePct;
+  // Maker limit entries fill at the signal price with fee only and a
+  // deterministic fill rate (65 % by default for execution.entryOrder=limit);
+  // taker entries pay slippage on top. Exits stay taker (conservative).
+  const makerFillPct = Math.max(
+    0,
+    Math.min(100, Number(options.makerFillPct ?? (config.execution.entryOrder === "limit" ? MAKER_FILL_PCT : 0)) || 0),
+  );
+  const entryCostPct = makerFillPct > 0 ? feePct : feePct + slippagePct;
+  const exitCostPct = feePct + slippagePct;
   const use4h = options.use4h !== false;
   const warmup = options.warmup ?? 120; // 120 h = 30 4h bars: the slow SMA needs 26, plus room
   const maxOpen = config.risk.maxOpenTrades > 0 ? config.risk.maxOpenTrades : Number.POSITIVE_INFINITY;
@@ -384,7 +392,7 @@ export async function backtestSymbol(
         // AdaptiveTrend: exit on the 1h close, ratchet on the completed 4h bar.
         // The current close is part of the peak before the strategy decides, the
         // same order the live engine uses.
-        open.highest = Math.max(open.highest, bar.close);
+        open.highest = Math.max(open.highest, bar.high);
         const step = manageAdaptive(completedH4(window), sinceWindow, config, {
           avg_price: open.entry_price,
           stop_loss: open.stop_loss,
@@ -432,7 +440,7 @@ export async function backtestSymbol(
         const soldAmount = open.amount * partial.ratio;
         const soldCost = open.cost * partial.ratio;
         const proceeds = soldAmount * exit.price;
-        const fees = soldCost * (costPct / 100) + proceeds * (costPct / 100);
+        const fees = soldCost * (entryCostPct / 100) + proceeds * (exitCostPct / 100);
         const gross = proceeds - soldCost;
         const net = gross - fees;
         open.partial_gross += gross;
@@ -448,8 +456,8 @@ export async function backtestSymbol(
         if (equity > riskState.peak) riskState.peak = equity;
       } else if (exit?.exit) {
         const proceeds = open.amount * exit.price;
-        const feeOut = proceeds * (costPct / 100);
-        const feeIn = open.cost * (costPct / 100);
+        const feeOut = proceeds * (exitCostPct / 100);
+        const feeIn = open.cost * (entryCostPct / 100);
         const pnl = proceeds - open.cost;
         const fees = feeIn + feeOut;
         const net = pnl - fees;
@@ -518,6 +526,9 @@ export async function backtestSymbol(
           continue;
         }
         setups += 1;
+        if (makerFillPct > 0 && !makerFillsAt(symbol, bar.ts, makerFillPct)) {
+          continue;
+        }
         if (i !== lastSignalBar) {
           lastSignalBar = i;
           const entry = bar.close;
@@ -596,7 +607,7 @@ export async function backtestSymbol(
   if (open) {
     const lastBar = candles[candles.length - 1];
     const proceeds = open.amount * lastBar.close;
-    const fees = open.cost * (costPct / 100) + proceeds * (costPct / 100);
+    const fees = open.cost * (entryCostPct / 100) + proceeds * (exitCostPct / 100);
     const pnl = proceeds - open.cost;
     const net = pnl - fees;
     const totalPnl = open.partial_gross + pnl;
@@ -720,7 +731,10 @@ export async function backtestPortfolio(
   const startBalance = options.startBalance ?? 1000;
   const feePct = options.feePct ?? BACKTEST_FEE_PCT;
   const slippagePct = options.slippagePct ?? BACKTEST_SLIPPAGE_PCT;
-  const makerFillPct = Math.max(0, Math.min(100, Number(options.makerFillPct) || 0));
+  const makerFillPct = Math.max(
+    0,
+    Math.min(100, Number(options.makerFillPct ?? (config.execution.entryOrder === "limit" ? MAKER_FILL_PCT : 0)) || 0),
+  );
   // A maker entry fills at the signal price (fee only); taker entries pay
   // slippage on top. `makerFillPct` switches the maker model on.
   const entryCostPct = makerFillPct > 0 ? feePct : feePct + slippagePct;

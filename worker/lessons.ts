@@ -2,6 +2,7 @@ import { parseJsonObject, routerAiChatDetailed, selfImproveChat, selfImproveInfo
 import { glmCostRub } from "./glmBudget";
 import { glmReviewExamples, glmReviewStats } from "./glmReview";
 import { shadowTradeExamples, shadowTradeStats } from "./shadow";
+import { executionStats } from "./executionStats";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
 import { isAdaptiveEngine } from "./profiles";
@@ -222,6 +223,7 @@ export const TUNABLE: Record<string, TunableSpec> = {
   "indicators.adaptive.entryEma": { label: "1h EMA-фильтр входа", options: ["off", "up"] },
   "indicators.adaptive.btcGate": { label: "BTC-гейт вкл", min: 0, max: 1, boolean: true },
   "indicators.adaptive.fixedTarget": { label: "Фиксированный тейк вкл", min: 0, max: 1, boolean: true },
+  "indicators.adaptive.partialTrailMult": { label: "Трейлинг остатка после части, ATR ×", min: 1, max: 5 },
 
   // Risk, costs and portfolio limits.
   "risk.riskPerTradePct": { label: "Риск на сделку, %", min: 0.1, max: 5 },
@@ -253,6 +255,7 @@ export const TUNABLE: Record<string, TunableSpec> = {
 
   // Execution.
   "execution.entryOrder": { label: "Тип входа (лимит/маркет)", options: ["limit", "market"] },
+  "execution.takeProfitOrder": { label: "Тип тейк-выхода (лимит/маркет)", options: ["limit", "market"] },
 };
 
 /** Numeric/boolean tunables only — used by the numeric optimizer UI. */
@@ -895,7 +898,7 @@ export function strategyEngineSummary(config: StrategyConfig): string {
     `marketFilter ${mf?.enabled ? "вкл" : "выкл"} (BTC-режим ${mf?.btcRegimeMode}: падение ${mf?.btcDailyDropPct}%/просадка ${mf?.btcDrawdownPct}%/размер ×${mf?.btcWeakSizeFactor}, ` +
     `оборот ≥${mf?.minTurnoverQuote} USDT, ATR 4h ${mf?.minAtrPct}–${mf?.maxAtrPct}%, доходность монеты 30д ≥${mf?.minCoinReturn30dPct}%); ` +
     `вход: requireAll ${config.entry.requireAll ? "да" : "нет"}, minScore ${config.entry.minScore}, maxChasePct ${config.entry.maxChasePct ?? 5}; ` +
-    `исполнение: ${config.execution.entryOrder}, ИИ-фильтр minConfidence ${config.ai.minConfidence};`;
+    `исполнение: вход ${config.execution.entryOrder}, тейк ${config.execution.takeProfitOrder}, трейлинг остатка после части ${config.indicators.adaptive.partialTrailMult ?? 2.2}×ATR, ИИ-фильтр minConfidence ${config.ai.minConfidence};`;
   if (!isAdaptiveEngine(config)) {
     const i = config.indicators;
     return (
@@ -1047,6 +1050,7 @@ export function fitBotReviewPayload(
   if (payload.shadow_trades?.examples) delete payload.shadow_trades.examples;
   if (size() <= maxChars) return;
   if (payload.shadow_trades) delete payload.shadow_trades;
+  if (payload.execution) delete payload.execution;
   if (size() <= maxChars) return;
 
   // Bulky per-trade extras go first, but every trade context stays.
@@ -1242,6 +1246,7 @@ export async function analyzeBot(
   const glmExamples = glmReview && glmReview.total ? await glmReviewExamples(env, 10) : [];
   const shadowStats = await shadowTradeStats(env).catch(() => null);
   const shadowExamples = shadowStats && shadowStats.total ? await shadowTradeExamples(env, 10) : [];
+  const execStats = await executionStats(env).catch(() => null);
   const payload: any = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     engine: strategyEngineSummary(config),
@@ -1257,6 +1262,17 @@ export async function analyzeBot(
       ? {
           stats: shadowStats,
           examples: shadowExamples,
+        }
+      : undefined,
+    execution: execStats
+      ? {
+          live_entry_fill_rate: execStats.live_entry_fill_rate,
+          live_entry_attempts: execStats.live_entry_attempts,
+          live_tp_limit_fill_rate: execStats.live_tp_limit_fill_rate,
+          live_tp_limit_attempts: execStats.live_tp_limit_attempts,
+          live_tp_fallbacks: execStats.live_tp_fallbacks,
+          dry_entry_attempts: execStats.dry_entry_attempts,
+          groups: execStats.groups,
         }
       : undefined,
     losing_trades: trades,
