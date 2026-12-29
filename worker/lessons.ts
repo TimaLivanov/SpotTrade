@@ -236,6 +236,8 @@ export const TUNABLE: Record<string, TunableSpec> = {
   "risk.maxRiskMultiplier": { label: "Потолок множителя риска", min: 1, max: 2 },
   "risk.maxTotalRiskPct": { label: "Портфельный лимит риска, % (0 = выкл)", min: 0, max: 20 },
   "risk.maxTotalExposurePct": { label: "Портфельный лимит экспозиции, % (0 = выкл)", min: 0, max: 100 },
+  "risk.maxPositionsPerCoin": { label: "Макс. позиций на монету (все боты)", min: 1, max: 3, integer: true },
+  "risk.maxCorrelatedPositions": { label: "Макс. позиций в коррелированной группе (все боты)", min: 1, max: 6, integer: true },
   "ai.minConfidence": { label: "Мин. уверенность ИИ", min: 0.3, max: 0.9 },
 
   // Market-level entry filter.
@@ -824,7 +826,7 @@ const BOT_REVIEW_SYSTEM =
   "Предложения — только из списка tunable_parameters: числовые/переключатели заданы как [path, текущее значение, min, max] (переключатели 0/1), перечисления — [path, текущее значение, 'enum', 'v1|v2|...'] и to должно быть строкой из options. Значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
   "Можно менять концепцию и модули (kind, style, doubleExit, breakoutExit, marketFilter, execution.entryOrder, включение/выключение индикаторов и адаптивных фильтров) — автоулучшение всегда применяет изменения на КЛОНЕ, оригинал не трогается. " +
   "Если kind=classic, движок читает классические индикаторы (EMA/RSI/MACD/BB/объём/тренд/ATR) и exit.*; если kind=adaptive/profile/style — блок indicators.adaptive, marketFilter и модули выходов; не предлагай поля, которые выбранный kind не читает, без смены kind. " +
-  "Жёсткие запреты (предложения, нарушающие их, будут отклонены): только спот, без плеча/шортов/усреднения/мартингейла; initialStopMult ≤ 0.75 и нельзя отключать жёсткий стоп (0); не расширять стоп (initialStopMult, atr.slMult, stopLossPct, breakoutExit.emergencyPct) без post-exit фактов; не увеличивать риск и не ослаблять защиту (riskPerTradePct, maxPositionQuotePct, maxOpenTrades, dailyLossLimitPct, bearSizeFactor, maxRiskMultiplier, maxTotalRiskPct/maxTotalExposurePct, dynamicRisk, minEdgeFeeMult — только строже или без изменений). " +
+  "Жёсткие запреты (предложения, нарушающие их, будут отклонены): только спот, без плеча/шортов/усреднения/мартингейла; initialStopMult ≤ 0.75 и нельзя отключать жёсткий стоп (0); не расширять стоп (initialStopMult, atr.slMult, stopLossPct, breakoutExit.emergencyPct) без post-exit фактов; не увеличивать риск и не ослаблять защиту (riskPerTradePct, maxPositionQuotePct, maxOpenTrades, dailyLossLimitPct, bearSizeFactor, maxRiskMultiplier, maxTotalRiskPct/maxTotalExposurePct, maxPositionsPerCoin/maxCorrelatedPositions, dynamicRisk, minEdgeFeeMult — только строже или без изменений). " +
   `В trade_ids предложения укажи не менее ${MIN_LESSON_TRADE_REFS} разобранных сделок. Максимум 4 предложения. ` +
   "Верни СТРОГО JSON:\n" +
   "{\n" +
@@ -881,6 +883,7 @@ export function strategyEngineSummary(config: StrategyConfig): string {
     `дневной лимит убытка ${risk.dailyLossLimitPct}%, мин. уверенность ${risk.minConfidence}, мин. цель ${risk.minEdgeFeeMult}×комиссий, ` +
     `динамический риск ${risk.dynamicRisk ? "вкл" : "выкл"} (потолок ×${risk.maxRiskMultiplier}), ` +
     `портфельные лимиты риск ${risk.maxTotalRiskPct}% / экспозиция ${risk.maxTotalExposurePct}% (0 = выкл), ` +
+    `корреляционные лимиты: монета ${risk.maxPositionsPerCoin ?? 1}, группа ${risk.maxCorrelatedPositions ?? 2}, ` +
     `мин. размер ${risk.minPositionQuote} (${risk.minPositionSharePct}% от макс.);`;
   const exitLine =
     `выход: EMA-кросс вниз ${config.exit.emaCrossDown ? "вкл" : "выкл"}, stopLossPct=${config.exit.stopLossPct}, takeProfitPct=${config.exit.takeProfitPct}; ` +

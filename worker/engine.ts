@@ -687,6 +687,8 @@ function isRoutineRiskRejection(reason: string): boolean {
     /запрещает новые входы/i.test(reason) ||
     /ниже минимума .*комиссии/i.test(reason) ||
     /Портфельный лимит/i.test(reason) ||
+    /Лимит на монету/i.test(reason) ||
+    /Корреляционный лимит/i.test(reason) ||
     /Торговля выключена/i.test(reason)
   );
 }
@@ -1200,7 +1202,7 @@ async function runBot(
 
       let tradeId: number | null = null;
       if (status === "approved" && enabled) {
-          const risk = await evaluateRisk(env, account, entryConfig, signal, dryRun, bot.id, sizeFactor, news?.risk ?? 0, riskContext);
+          const risk = await evaluateRisk(env, account, entryConfig, signal, dryRun, bot.id, sizeFactor, news?.risk ?? 0, riskContext, market);
         if (!risk.approved) {
           status = "rejected";
           rejection = risk.reason;

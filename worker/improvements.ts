@@ -280,6 +280,8 @@ const RISK_INCREASE_PATHS = new Set([
   "risk.maxOpenTrades",
   "risk.dailyLossLimitPct",
   "risk.maxRiskMultiplier",
+  "risk.maxPositionsPerCoin",
+  "risk.maxCorrelatedPositions",
 ]);
 
 /**
@@ -303,6 +305,9 @@ function riskIncreaseReason(path: string, from: number, to: number): string | nu
   if (path === "risk.maxTotalRiskPct" || path === "risk.maxTotalExposurePct") {
     if (to <= 0 && from > 0) return "отключение портфельного лимита запрещено (риск не увеличивать)";
     if (from > 0 && to > from) return "увеличение портфельного лимита запрещено (можно только снижать)";
+  }
+  if (path === "risk.maxPositionsPerCoin" || path === "risk.maxCorrelatedPositions") {
+    if (to <= 0 && from > 0) return "отключение корреляционного лимита запрещено (риск не увеличивать)";
   }
   return null;
 }

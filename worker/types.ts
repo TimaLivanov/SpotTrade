@@ -147,6 +147,17 @@ export interface StrategyConfig {
     maxTotalRiskPct: number;
     /** Account-wide exposure cap: open cost + new position cost, % of equity. 0 = off. */
     maxTotalExposurePct: number;
+    /**
+     * Cross-bot coin limit: max open positions on the same base asset across
+     * ALL bots/manual positions of the exchange account (1 = no duplicates).
+     */
+    maxPositionsPerCoin: number;
+    /**
+     * Cross-bot correlated-group limit: max open positions from one correlated
+     * group (majors/L1/memes/DeFi/AI/… or price correlation r ≥ 0.70) across
+     * ALL bots of the exchange account. 0 = off.
+     */
+    maxCorrelatedPositions: number;
   };
   /** Market-level entry filter: BTC regime, liquidity, volatility corridor. */
   marketFilter: MarketFilterConfig;
@@ -353,6 +364,8 @@ export const DEFAULT_CONFIG: StrategyConfig = {
     maxRiskMultiplier: 1.2,
     maxTotalRiskPct: 0,
     maxTotalExposurePct: 0,
+    maxPositionsPerCoin: 1,
+    maxCorrelatedPositions: 2,
   },
   marketFilter: {
     enabled: true,

@@ -1,8 +1,9 @@
-import type { Env, StrategyConfig, TradeSignal } from "./types";
-import { fetchBalance } from "./exchanges";
+import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
+import { fetchBalance, toCanonicalSymbol } from "./exchanges";
 import type { ExchangeAccount } from "./types";
 import { tradingEnabled } from "./db";
 import { ROUND_TRIP_COST_PCT, ROUND_TRIP_FEE_PCT } from "./costs";
+import { baseAsset, checkCorrelation, correlationGroup, isKnownGroup } from "./correlation";
 
 export interface RiskDecision {
   approved: boolean;
@@ -140,6 +141,8 @@ export async function evaluateRisk(
   newsRisk = 0,
   /** Precomputed account risk state (once per bot per cycle). */
   riskContext?: RiskContext | null,
+  /** Cycle's candle map (exchange|symbol|1h) for dynamic price correlation. */
+  market?: Map<string, Candle[]> | null,
 ): Promise<RiskDecision> {
   const dryRun =
     dryRunOverride ?? (config.execution.mode !== "live" || env.DRY_RUN !== "false");
@@ -182,6 +185,72 @@ export async function evaluateRisk(
         balance: 0,
         dryRun,
       };
+    }
+  }
+
+  // Cross-bot correlated-entry protection on the shared exchange account:
+  //  1) one base coin — limit across ALL bots (maxPositionsPerCoin, default 1);
+  //  2) one correlated group (static sector group or dynamic 1h correlation
+  //     r >= 0.70) — limit across ALL bots (maxCorrelatedPositions, default 2).
+  // Engine's accountOpenSymbols guard is only an exact-symbol pre-filter and
+  // does not know about groups or other quote currencies; this gate does.
+  const coinLimit = Math.max(1, Number(risk.maxPositionsPerCoin ?? 1));
+  const groupLimit = Math.max(0, Number(risk.maxCorrelatedPositions ?? 2));
+  if (coinLimit > 0 || groupLimit > 0) {
+    const { results: openRows } = await env.DB.prepare(
+      "SELECT symbol, bot_id FROM positions WHERE exchange_account_id = ? AND status = 'open' AND amount > 0",
+    )
+      .bind(account.id)
+      .all<{ symbol: string; bot_id: number | null }>();
+    const openPositions = openRows || [];
+    if (openPositions.length) {
+      const newBase = baseAsset(signal.symbol);
+      const sameCoin = openPositions.filter((p) => baseAsset(p.symbol) === newBase);
+      if (coinLimit > 0 && sameCoin.length >= coinLimit) {
+        return {
+          approved: false,
+          reason: `Лимит на монету ${newBase}: уже открыто ${sameCoin.length}/${coinLimit} по всем ботам (${sameCoin
+            .map((p) => p.symbol)
+            .join(", ")})`,
+          quoteAmount: 0,
+          balance: 0,
+          dryRun,
+        };
+      }
+      if (groupLimit > 0) {
+        const lookupCandles = (symbol: string): Candle[] | null => {
+          if (!market) return null;
+          const canonical = toCanonicalSymbol(symbol);
+          return (
+            market.get(`${account.exchange}|${canonical}|1h`) ??
+            market.get(`${account.exchange}|${symbol}|1h`) ??
+            null
+          );
+        };
+        const newCandles = lookupCandles(signal.symbol);
+        const correlated: Array<{ symbol: string; detail: string }> = [];
+        for (const p of openPositions) {
+          if (baseAsset(p.symbol) === newBase) continue;
+          const match = checkCorrelation(signal.symbol, p.symbol, newCandles, lookupCandles(p.symbol));
+          if (match.correlated) correlated.push({ symbol: p.symbol, detail: match.detail });
+        }
+        if (correlated.length >= groupLimit) {
+          const group = correlationGroup(signal.symbol);
+          const label = isKnownGroup(group) ? `группа «${group}»` : "коррелированные монеты";
+          return {
+            approved: false,
+            reason:
+              `Корреляционный лимит (${label}): уже открыто ${correlated.length}/${groupLimit} по всем ботам — ` +
+              correlated
+                .slice(0, 5)
+                .map((c) => `${c.symbol} (${c.detail})`)
+                .join(", "),
+            quoteAmount: 0,
+            balance: 0,
+            dryRun,
+          };
+        }
+      }
     }
   }
 
