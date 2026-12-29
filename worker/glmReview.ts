@@ -253,7 +253,8 @@ async function reviewBatch(env: Env, items: BatchItem[]): Promise<number> {
       { role: "system", content: BATCH_SYSTEM },
       { role: "user", content: JSON.stringify(payload) },
     ],
-    { json: true, temperature: 0.15, maxTokens, purpose: "signal_review", botId: null },
+    // Streaming batch filter: low reasoning is enough and cheaper.
+    { json: true, temperature: 0.15, maxTokens, purpose: "signal_review", botId: null, reasoning: "low" },
   );
   const parsed = parseJsonObject<any>(reply.content);
   if (!parsed) throw new Error("GLM вернул ответ без JSON");

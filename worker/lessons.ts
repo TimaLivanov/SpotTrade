@@ -1299,8 +1299,10 @@ export async function analyzeBot(
   let provider: "routerai" | "groq" = routerAi ? "routerai" : "groq";
   let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
   const reviewMaxTokens = requireGlm ? 4096 : 1400;
-  const chatOptions = { json: true, temperature: 0.2, maxTokens: reviewMaxTokens, purpose: force ? "force_improvement" : "improvement", botId: bot.id };
-  const chat = async (opts: { json?: boolean; temperature?: number; maxTokens?: number; purpose?: string; botId?: number | null }) => {
+  // Strategy improvement needs maximum depth on slices and shadow trades;
+  // the 4/day improvement cap keeps the medium-reasoning cost inside budget.
+  const chatOptions = { json: true, temperature: 0.2, maxTokens: reviewMaxTokens, purpose: force ? "force_improvement" : "improvement", botId: bot.id, reasoning: "medium" };
+  const chat = async (opts: { json?: boolean; temperature?: number; maxTokens?: number; purpose?: string; botId?: number | null; reasoning?: string }) => {
     if (requireGlm) {
       if (!env.ROUTERAI_API_KEY) throw new Error("GLM недоступен: ROUTERAI_API_KEY не настроен — проверка отложена");
       const reply = await routerAiChatDetailed(env, messages, opts);
@@ -1337,6 +1339,7 @@ export async function analyzeBot(
       maxTokens: reviewMaxTokens,
       purpose: force ? "force_improvement" : "improvement",
       botId: bot.id,
+      reasoning: "medium",
     });
     content = reply.content;
     model = reply.model;

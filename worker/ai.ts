@@ -111,6 +111,8 @@ interface ChatOptions {
   botId?: number | null;
   /** When false, the daily GLM request cap is not enforced (default: enforced). */
   ignoreBudget?: boolean;
+  /** Reasoning effort override for GLM (low | medium | high); defaults to ROUTERAI_REASONING. */
+  reasoning?: string;
 }
 
 /** Provider/model used by the self-improvement loop (read-only diagnostics). */
@@ -155,7 +157,9 @@ function parseUsage(data: any): ChatUsage {
 
 /**
  * RouterAI (OpenAI-compatible) chat call used by the self-improvement loop.
- * GLM-5.3 always thinks, so reasoning effort is forced low to save balance.
+ * GLM-5.3 always thinks; reasoning effort is chosen per task (options.reasoning,
+ * default ROUTERAI_REASONING/low): strategy improvements use medium for deep
+ * analysis of slices/shadow trades, batch signal reviews stay low (cheaper).
  * Budget is checked BEFORE every network call using the worst-case cost
  * (estimated prompt + full max_tokens) and the monthly reserve.
  * Retries: at most ONE explicit retry, and only for a concrete failure
@@ -171,8 +175,9 @@ export async function routerAiChatDetailed(
   if (!env.ROUTERAI_API_KEY) throw new Error("ROUTERAI_API_KEY не настроен");
   const base = (env.ROUTERAI_BASE_URL || "https://routerai.ru/api/v1").replace(/\/+$/, "");
   const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
-  const reasoning = env.ROUTERAI_REASONING ?? "low";
-  const sendReasoning = Boolean(reasoning) && (model.includes("glm") || Boolean(env.ROUTERAI_REASONING));
+  const reasoning = options.reasoning ?? env.ROUTERAI_REASONING ?? "low";
+  const sendReasoning =
+    Boolean(reasoning) && (model.includes("glm") || Boolean(env.ROUTERAI_REASONING) || Boolean(options.reasoning));
   const purpose = options.purpose || "other";
   let withJson = Boolean(options.json);
   let maxTokens = Math.max(1, Math.floor(Number(options.maxTokens) || 900));
