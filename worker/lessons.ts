@@ -1,6 +1,7 @@
 import { parseJsonObject, routerAiChatDetailed, selfImproveChat, selfImproveInfo, selfImproveModel } from "./ai";
 import { glmCostRub } from "./glmBudget";
 import { glmReviewExamples, glmReviewStats } from "./glmReview";
+import { shadowTradeExamples, shadowTradeStats } from "./shadow";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
 import { isAdaptiveEngine } from "./profiles";
@@ -802,6 +803,7 @@ const BOT_REVIEW_SYSTEM =
   "Ты — наставник по спотовой алготрейдинговой стратегии (только спот: без плеча, маржи, фьючерсов и шортов). " +
   "Тебе дают описание логики движка (engine), статистику бота (stats: WinRate, Profit Factor, комиссии), " +
   "второй вердикт GLM по пропущенным сигналам (glm_signal_reviews: одобрил/отклонил и фактическое движение цены, включая упущенную прибыль), " +
+  "виртуальные теневые сделки по отклонённым сигналам с их PnL (shadow_trades), " +
   "агрегированные срезы закрытых сделок (market_slices: время выхода МСК, время удержания, причина выхода, символ, режим BTC, тренд 4h) " +
   "и последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, MFE/MAE, post_exit, причина выхода, сигнал и вердикт ИИ при входе. " +
   "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки и превратить их в (1) уроки — короткие правила, которые ИИ-фильтр будет проверять перед каждым входом, " +
@@ -1039,6 +1041,10 @@ export function fitBotReviewPayload(
   if (size() <= maxChars) return;
   if (payload.glm_signal_reviews) delete payload.glm_signal_reviews;
   if (size() <= maxChars) return;
+  if (payload.shadow_trades?.examples) delete payload.shadow_trades.examples;
+  if (size() <= maxChars) return;
+  if (payload.shadow_trades) delete payload.shadow_trades;
+  if (size() <= maxChars) return;
 
   // Bulky per-trade extras go first, but every trade context stays.
   for (const trade of trades) {
@@ -1231,6 +1237,8 @@ export async function analyzeBot(
   const slices = await closedTradeSlices(env, bot.id);
   const glmReview = await glmReviewStats(env).catch(() => null);
   const glmExamples = glmReview && glmReview.total ? await glmReviewExamples(env, 10) : [];
+  const shadowStats = await shadowTradeStats(env).catch(() => null);
+  const shadowExamples = shadowStats && shadowStats.total ? await shadowTradeExamples(env, 10) : [];
   const payload: any = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     engine: strategyEngineSummary(config),
@@ -1240,6 +1248,12 @@ export async function analyzeBot(
       ? {
           stats: glmReview,
           examples: glmExamples,
+        }
+      : undefined,
+    shadow_trades: shadowStats
+      ? {
+          stats: shadowStats,
+          examples: shadowExamples,
         }
       : undefined,
     losing_trades: trades,
@@ -1262,6 +1276,7 @@ export async function analyzeBot(
       "Движок проверяет стоп-лосс раз в минуту, поэтому выход на 0–1 % хуже стопа — нормальное проскальзывание, а не ошибка.",
       "post_exit_* в excursions — движение цены за 24 ч после выхода: если post_exit_returned_to_entry=false, расширение стопа увеличило бы убыток.",
       "glm_signal_reviews.stats — итоги второго мнения GLM по пропущенным (неисполненным) сигналам за всё время: held_* = GLM отклонил, approved_* = GLM одобрил, но Groq/исполнение не вошли; missed_profit_avg/max = упущенная прибыль (максимальный рост цены за 24ч после сигнала, %), avoided_loss_avg = глубина падения, которую отказ избежал, hypothetical_avg_pct = средний результат входа со стопом/тейком (первое касание), tp_first/sl_first/neither/both = исходы. examples — последние разобранные сигналы. Если held_missed_profit_avg заметно положителен, отказы отклоняют перспективные входы (предложи смягчить фильтры входа в пределах tunable_parameters); если approved_missed_profit_avg отрицателен или sl_first преобладает — вердикт GLM «buy» ошибочен, усиливать вход не нужно.",
+      "shadow_trades.stats — виртуальные сделки по ОТКЛОНЁННЫМ сигналам (вход/стоп/тейк сигнала, 1h-свечи, комиссия 0.2%): closed/wins/losses/winrate/avg_pnl_pct/total_pnl_usdt (на 100 USDT входа)/profit_factor, исходы tp/sl/timeout, open_avg_pnl_pct — текущий нереализованный PnL открытых теневых позиций. Если теневые сделки в плюсе и WR высокий — фильтры отклоняют прибыльные входы (можно смягчить в пределах tunable_parameters); если в минусе — отказы защищают капитал. examples — последние закрытые.",
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };

@@ -16,6 +16,7 @@ import {
 import { learningOverview } from "./learning";
 import { formatGlmBudget, glmBudgetState } from "./glmBudget";
 import { glmReviewStats, type GlmReviewStats } from "./glmReview";
+import { shadowTradeStats } from "./shadow";
 import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
 export async function tgSend(
@@ -696,6 +697,15 @@ async function statusText(env: Env): Promise<string> {
   const enabled = (await getSetting(env.DB, "trading_enabled", "1")) !== "0";
   const signals = await env.DB.prepare("SELECT COUNT(*) AS n FROM signals").first<any>();
   const glm = await glmBudgetState(env).catch(() => null);
+  const shadow = await shadowTradeStats(env).catch(() => null);
+  const shadowLine =
+    shadow && shadow.total
+      ? `\nТеневые сделки (отклонённые сигналы): закрыто ${shadow.closed}, открыто ${shadow.open}, ` +
+        (shadow.winrate == null ? "WR —" : `WR ${shadow.winrate}%`) +
+        (shadow.avg_pnl_pct == null ? "" : `, ср. ${shadow.avg_pnl_pct >= 0 ? "+" : ""}${shadow.avg_pnl_pct}%`) +
+        (shadow.total_pnl_usdt == null ? "" : `, итог ${shadow.total_pnl_usdt >= 0 ? "+" : ""}${shadow.total_pnl_usdt} USDT на 100 USDT входа`) +
+        ` (TP ${shadow.tp} / SL ${shadow.sl} / таймаут ${shadow.timeout})`
+      : "";
   return (
     "📊 <b>Статус системы</b>\n" +
     `Торговля: ${enabled ? "✅ включена" : "🛑 выключена"}\n` +
@@ -703,6 +713,7 @@ async function statusText(env: Env): Promise<string> {
     `Открытых позиций: ${pos?.n ?? 0}\n` +
     `Сигналов: ${signals?.n ?? 0}\n` +
     `Сделок: ${trades?.n ?? 0}, PnL: ${Number(trades?.pnl ?? 0).toFixed(2)} USDT` +
+    shadowLine +
     (glm ? `\n${escapeHtml(formatGlmBudget(glm))}` : "")
   );
 }

@@ -22,6 +22,7 @@ import type { BotRow, Candle, Env, ExchangeAccount, StrategyConfig, TradeSignal 
 import { mergeConfig } from "./types";
 import { completedH4, evaluateAdaptiveEntry, evaluateEntry, manageAdaptive } from "./strategy";
 import { applyStyle, isAdaptiveEngine, loadCoinProfiles, normalizeCoinStyle, type CoinProfileRow } from "./profiles";
+import { syncShadowTrades } from "./shadow";
 import type { CoinStyle } from "./types";
 
 export interface CycleResult {
@@ -556,6 +557,15 @@ export async function runCycle(env: Env, onlyBotId?: number): Promise<CycleResul
   // when its coin left the bot's list (pruned, edited) or it was opened by
   // hand. Runs before the bots so capital protection gets budget first.
   await protectOpenPositions(env, plans, market, failed, tradingMode.effective, result);
+
+  // Phase 2c — shadow trades on rejected signals (zero exchange requests: the
+  // 1h candles above are already in memory). Never breaks the trading cycle.
+  try {
+    await syncShadowTrades(env, market);
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    await logEvent(env, "warning", `Теневые сделки не обновлены: ${message}`.slice(0, 400), null);
+  }
 
   // Phase 3 — run each bot on the shared market data. A low request budget
   // must never skip the whole bot: exits were already decided from the fetched
