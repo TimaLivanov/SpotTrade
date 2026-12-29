@@ -14,6 +14,8 @@ import {
   type SwitchProgressItem,
 } from "./improvements";
 import { learningOverview } from "./learning";
+import { formatGlmBudget, glmBudgetState } from "./glmBudget";
+import { glmReviewStats } from "./glmReview";
 import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
 export async function tgSend(
@@ -240,15 +242,21 @@ export async function sendLearningTrialStarted(env: Env, improvement: Improvemen
         )
         .join("\n")
     : `— только уроки ИИ${improvement.lesson_ids.length ? ` (${improvement.lesson_ids.length} шт.)` : ""}`;
+  const decision = improvement.provider === "routerai" || !improvement.provider ? "GLM-5.3 (RouterAI)" : String(improvement.provider);
   const text =
     `🧪 <b>Старт испытания улучшения</b>\n` +
     `Бот: <b>${escapeHtml(improvement.bot_name || `#${improvement.bot_id}`)}</b>\n` +
     `Стратегия: ${escapeHtml(improvement.source_strategy_name || `#${improvement.source_strategy_id}`)} → ` +
     `<b>${escapeHtml(improvement.clone_strategy_name || "улучшенная копия")}</b>\n` +
+    `Кто решил: <b>${escapeHtml(decision)}</b> — финальное решение по улучшению; Groq только предлагает и одобряет живые входы\n` +
     `Закрыто с прошлого разбора: ${improvement.closed_since}, убыточных: ${improvement.losses_since}\n\n` +
-    (improvement.summary ? `<b>Почему:</b> ${escapeHtml(improvement.summary)}\n\n` : "") +
-    `<b>Что меняем:</b>\n${changesText}\n\n` +
-    `<b>Прогноз проверки:</b> ${escapeHtml(gateForecastText(improvement.gate))}\n\n` +
+    `<b>Что изменено:</b>\n${changesText}\n\n` +
+    `<b>Зачем:</b> ${escapeHtml((improvement.summary || "улучшение параметров по фактам закрытых сделок").slice(0, 900))}\n\n` +
+    `<b>Как повлияет:</b> ${escapeHtml(gateForecastText(improvement.gate))}\n` +
+    `Ожидание: выше качество входов и меньше убыточных серий; решение подтверждается или откатывается на испытании.\n\n` +
+    `<b>Полезная информация:</b> уроков принято ${improvement.lesson_ids.length}; ` +
+    `критерий отката — ${escapeHtml(improvement.trial_until ? `до ${improvement.trial_until} UTC` : "срок 14 дней")}, ` +
+    `минимум 10 закрытых сделок.\n\n` +
     trialResultMarkup(improvement.id, improvement.trial_until ? `до ${improvement.trial_until} UTC` : "срок 14 дней") +
     (switchId ? `\n\nИспытание №${switchId} можно отменить кнопкой ниже.` : "");
   try {
@@ -383,6 +391,51 @@ async function learningText(env: Env): Promise<string> {
     `<b>Последние улучшения:</b>\n${improvementsText}\n\n` +
     `<b>Журнал обучения:</b>\n${journalText}`
   );
+}
+
+async function glmText(env: Env): Promise<string> {
+  const budget = await glmBudgetState(env).catch(() => null);
+  const stats = await glmReviewStats(env).catch(() => null);
+  const fmt = (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
+  const lines = [
+    "🤖 <b>GLM-5.3</b>",
+    budget ? escapeHtml(formatGlmBudget(budget)) : "Счётчик недоступен",
+    budget && budget.low
+      ? `⚠️ Осталось мало запросов (${budget.remaining} ≤ порога ${budget.low_threshold}) — скоро потребуется пополнение RouterAI.`
+      : null,
+  ].filter(Boolean);
+  if (stats) {
+    lines.push(
+      "",
+      `<b>Спорные сигналы (всего ${stats.total}):</b>`,
+      `Одобрил бы: ${stats.approved} · 1ч ${fmt(stats.approved_avg_1h)} · 4ч ${fmt(stats.approved_avg_4h)} · 24ч ${fmt(stats.approved_avg_24h)}`,
+      `Отклонил бы: ${stats.held} · 1ч ${fmt(stats.held_avg_1h)} · 4ч ${fmt(stats.held_avg_4h)} · 24ч ${fmt(stats.held_avg_24h)}`,
+    );
+  }
+  return lines.join("\n");
+}
+
+export async function sendGlmReviewReport(
+  env: Env,
+  summary: { collected: number; reviewed: number; evaluated: number; skipped_budget: number; failed: number; stats: { total: number; approved: number; held: number; approved_avg_1h: number | null; approved_avg_4h: number | null; approved_avg_24h: number | null; held_avg_1h: number | null; held_avg_4h: number | null; held_avg_24h: number | null } },
+): Promise<boolean> {
+  if (!summary.reviewed && !summary.evaluated) return false;
+  try {
+    const fmt = (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
+    const budget = await glmBudgetState(env).catch(() => null);
+    const text =
+      `🤖 <b>GLM: фоновый разбор спорных сигналов</b>\n` +
+      `Новых к разбору: ${summary.collected}, GLM проверил: ${summary.reviewed}, оценено по цене: ${summary.evaluated}` +
+      (summary.skipped_budget ? `, отложено из-за лимита: ${summary.skipped_budget}` : "") +
+      `\n\n<b>Итоги (${summary.stats.total}):</b>\n` +
+      `Одобрил бы (${summary.stats.approved}): 1ч ${fmt(summary.stats.approved_avg_1h)}, 4ч ${fmt(summary.stats.approved_avg_4h)}, 24ч ${fmt(summary.stats.approved_avg_24h)}\n` +
+      `Отклонил бы (${summary.stats.held}): 1ч ${fmt(summary.stats.held_avg_1h)}, 4ч ${fmt(summary.stats.held_avg_4h)}, 24ч ${fmt(summary.stats.held_avg_24h)}` +
+      (budget ? `\n\n${escapeHtml(formatGlmBudget(budget))}` : "");
+    await sendToAdmin(env, text);
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function answerCallback(env: Env, id: string, text: string): Promise<void> {
@@ -544,6 +597,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
       "/signal &lt;текст&gt; — разобрать сигнал\n" +
       "/ask &lt;вопрос&gt; — ИИ-аналитик\n" +
       "/learning — обучение: уроки, улучшения, журнал\n" +
+      "/glm — остаток запросов GLM и спорные сигналы\n" +
       "/kill — выключить торговлю\n" +
       "/resume — включить торговлю\n\n" +
       "Этот чат привязан для уведомлений.";
@@ -556,6 +610,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
   if (command === "/fix_take_profit") return tgSend(env, chatId, await fixTakeProfitText(env));
   if (command === "/trades") return tgSend(env, chatId, await tradesText(env));
   if (command === "/learning") return tgSend(env, chatId, await learningText(env), mainKeyboard);
+  if (command === "/glm") return tgSend(env, chatId, await glmText(env), mainKeyboard);
 
   if (command === "/start_bot" || command === "/stop_bot") {
     const running = command === "/start_bot";
@@ -624,18 +679,20 @@ async function statusText(env: Env): Promise<string> {
   const trades = await env.DB.prepare("SELECT COUNT(*) AS n, COALESCE(SUM(pnl),0) AS pnl FROM trades").first<any>();
   const enabled = (await getSetting(env.DB, "trading_enabled", "1")) !== "0";
   const signals = await env.DB.prepare("SELECT COUNT(*) AS n FROM signals").first<any>();
+  const glm = await glmBudgetState(env).catch(() => null);
   return (
     "📊 <b>Статус системы</b>\n" +
     `Торговля: ${enabled ? "✅ включена" : "🛑 выключена"}\n` +
     `Ботов: ${bots?.total ?? 0} (запущено: ${bots?.running ?? 0})\n` +
     `Открытых позиций: ${pos?.n ?? 0}\n` +
     `Сигналов: ${signals?.n ?? 0}\n` +
-    `Сделок: ${trades?.n ?? 0}, PnL: ${Number(trades?.pnl ?? 0).toFixed(2)} USDT`
+    `Сделок: ${trades?.n ?? 0}, PnL: ${Number(trades?.pnl ?? 0).toFixed(2)} USDT` +
+    (glm ? `\n${escapeHtml(formatGlmBudget(glm))}` : "")
   );
 }
 
 async function botsText(env: Env): Promise<string> {
-  const { results } = await env.DB.prepare("SELECT id, name, mode, status FROM bots ORDER BY id").all<any>();
+  const { results } = await env.DB.prepare("SELECT id, name, mode, status FROM bots WHERE archived_at IS NULL ORDER BY id").all<any>();
   if (!results.length) return "Ботов пока нет. Создай их в веб-интерфейсе.";
   const lines = results.map(
     (b) =>

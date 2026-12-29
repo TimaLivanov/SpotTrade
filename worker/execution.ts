@@ -3,7 +3,7 @@ import { logEvent } from "./db";
 import { fetchPrice, limitBuyBybit, marketBuyQuote, marketSellBase, subrequestBudgetLeft } from "./exchanges";
 import { protectiveLevels } from "./exits";
 import { notify, sellMessage } from "./notify";
-import { FEE_PCT_PER_SIDE, MAKER_FILL_PCT, SLIPPAGE_PCT_PER_SIDE } from "./costs";
+import { FEE_PCT_PER_SIDE, SLIPPAGE_PCT_PER_SIDE } from "./costs";
 import type { Env, ExchangeAccount, StrategyConfig, TradeSignal } from "./types";
 
 interface BotRef {
@@ -14,7 +14,10 @@ interface BotRef {
 /** Re-exported for callers that imported the old names from this module. */
 export const DRY_RUN_FEE_PCT = FEE_PCT_PER_SIDE;
 export const DRY_RUN_SLIPPAGE_PCT = SLIPPAGE_PCT_PER_SIDE;
-export const DRY_RUN_MAKER_FILL_PCT = MAKER_FILL_PCT;
+// Demo simulation no longer drops 35 % of valid entries by a synthetic hash:
+// the real maker fill rate is modelled in the backtest (MAKER_FILL_PCT), while
+// demo statistics need every approved entry to be measurable.
+export const DRY_RUN_MAKER_FILL_PCT = 100;
 
 function dryMakerFills(symbol: string, minuteBucket: number): boolean {
   let hash = 2166136261;

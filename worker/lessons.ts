@@ -1,4 +1,5 @@
-import { parseJsonObject, selfImproveChat, selfImproveInfo, selfImproveModel } from "./ai";
+import { parseJsonObject, routerAiChatDetailed, selfImproveChat, selfImproveInfo, selfImproveModel } from "./ai";
+import { glmCostRub } from "./glmBudget";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
 import { isAdaptiveEngine } from "./profiles";
@@ -91,6 +92,11 @@ export interface BotAnalysis {
   trades_analyzed: number[];
   patterns: Array<{ pattern: string; trade_ids: number[]; severity: string }>;
   model: string | null;
+  provider?: string | null;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cost_rub?: number;
+  forced?: number;
   created_at: string;
 }
 
@@ -744,6 +750,12 @@ export interface BotAnalysisResult {
   cached: boolean;
   min_closed_trades: number;
   min_losing_trades: number;
+  provider: "routerai" | "groq";
+  model: string;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cost_rub: number;
+  forced: boolean;
 }
 
 /**
@@ -795,6 +807,11 @@ function rowToAnalysis(row: any): BotAnalysis {
     trades_analyzed: parseJson<number[]>(row.trades_analyzed, []),
     patterns: parseJson(row.patterns, [] as BotAnalysis["patterns"]),
     model: row.model ?? null,
+    provider: row.provider ?? null,
+    prompt_tokens: Number(row.prompt_tokens || 0),
+    completion_tokens: Number(row.completion_tokens || 0),
+    cost_rub: Number(row.cost_rub || 0),
+    forced: Number(row.forced || 0),
     created_at: row.created_at,
   };
 }
@@ -977,9 +994,21 @@ export function fitBotReviewPayload(
 export async function analyzeBot(
   env: Env,
   bot: { id: number; name: string; strategy_id: number | null; config: string | null },
-  options: { limit?: number; since?: string | null; resultOwner?: LessonOwner } = {},
+  options: {
+    limit?: number;
+    since?: string | null;
+    resultOwner?: LessonOwner;
+    /** Force audit: ignore sample-size thresholds and review all closed trades. */
+    force?: boolean;
+    /** Final improvement decision must come from GLM; do not fall back to Groq. */
+    requireGlm?: boolean;
+  } = {},
 ): Promise<BotAnalysisResult> {
-  const limit = Math.min(MAX_REVIEW_TRADES, Math.max(MIN_REVIEW_TRADES, options.limit ?? DEFAULT_REVIEW_TRADES));
+  const force = Boolean(options.force);
+  const requireGlm = Boolean(options.requireGlm || force);
+  const maxLimit = force ? 30 : MAX_REVIEW_TRADES;
+  const minLimit = force ? 1 : MIN_REVIEW_TRADES;
+  const limit = Math.min(maxLimit, Math.max(minLimit, options.limit ?? DEFAULT_REVIEW_TRADES));
   // Where the analysis knows the strategy's existing lessons from.
   const sourceOwner: LessonOwner = { strategyId: bot.strategy_id, botId: bot.id };
   // Where new lessons and the parameter suggestion are stored. Automatic
@@ -988,22 +1017,28 @@ export async function analyzeBot(
   const owner: LessonOwner = options.resultOwner ?? sourceOwner;
 
   const { stats, losers } = await botStats(env, bot.id, options.since ?? null);
-  if (stats.closed < MIN_CLOSED_TRADES) {
-    throw new Error(
-      `Для разбора нужно минимум ${MIN_CLOSED_TRADES} закрытых сделок, у бота ${stats.closed}. ` +
-        `Осталось ${MIN_CLOSED_TRADES - stats.closed} — иначе ИИ будет делать выводы из случайности.`,
-    );
+  if (!force) {
+    if (stats.closed < MIN_CLOSED_TRADES) {
+      throw new Error(
+        `Для разбора нужно минимум ${MIN_CLOSED_TRADES} закрытых сделок, у бота ${stats.closed}. ` +
+          `Осталось ${MIN_CLOSED_TRADES - stats.closed} — иначе ИИ будет делать выводы из случайности.`,
+      );
+    }
+    if (!losers.length) {
+      throw new Error(`У бота пока нет убыточных закрытых сделок — разбирать нечего (нужно минимум ${MIN_LOSING_TRADES})`);
+    }
+    if (losers.length < MIN_LOSING_TRADES) {
+      const missing = MIN_LOSING_TRADES - losers.length;
+      throw new Error(
+        `Для разбора нужно минимум ${MIN_LOSING_TRADES} убыточные сделки, у бота ${losers.length}. ` +
+          `Подождите ещё ${missing} — иначе ИИ будет делать выводы из случайности.`,
+      );
+    }
+  } else if (!stats.closed) {
+    throw new Error("У бота нет закрытых сделок — принудительному разбору не на чем учиться");
   }
-  if (!losers.length) {
-    throw new Error(`У бота пока нет убыточных закрытых сделок — разбирать нечего (нужно минимум ${MIN_LOSING_TRADES})`);
-  }
-  if (losers.length < MIN_LOSING_TRADES) {
-    const missing = MIN_LOSING_TRADES - losers.length;
-    throw new Error(
-      `Для разбора нужно минимум ${MIN_LOSING_TRADES} убыточные сделки, у бота ${losers.length}. ` +
-        `Подождите ещё ${missing} — иначе ИИ будет делать выводы из случайности.`,
-    );
-  }
+  // Force mode reviews losing trades when they exist, otherwise all closed
+  // trades are already described by stats; use the losing list as context.
   const picked = losers.slice(0, limit);
 
   // Context per trade (reuses the single-trade review builder).
@@ -1068,7 +1103,9 @@ export async function analyzeBot(
       .map((l) => ({ text: l.text, status: l.status })),
     notes: [
       "tunable_parameters — массивы [path, текущее значение, min, max].",
-      `Защита от подгонки: уроки/выводы — минимум ${MIN_LESSON_TRADE_REFS} сделок; срезы market_slices — только ok=true (n>=${MIN_SLICE_TRADES}); числовые параметры стратегии — только при stats.closed>=${MIN_STRATEGY_CHANGE_TRADES}.`,
+      force
+        ? "РЕЖИМ ПРИНУДИТЕЛЬНОГО АУДИТА: пороги выборки отключены по решению пользователя. Используй ВСЕ переданные сделки и срезы, даже с малым n; всё равно опирайся на числа, не выдумывай. Уроки и изменения должны ссылаться на trade_ids из разобранных сделок."
+        : `Защита от подгонки: уроки/выводы — минимум ${MIN_LESSON_TRADE_REFS} сделок; срезы market_slices — только ok=true (n>=${MIN_SLICE_TRADES}); числовые параметры стратегии — только при stats.closed>=${MIN_STRATEGY_CHANGE_TRADES}.`,
       "engine — детерминированное описание логики движка; ИИ не меняет код, только параметры из tunable_parameters и уроки.",
       isAdaptiveEngine(config)
         ? "Стратегия AdaptiveTrend: перечислены только параметры, реально влияющие на её движок. Старые уроки про RSI buyMin/MACD/Боллинджер/ATR классического движка к ней не применяются."
@@ -1078,41 +1115,71 @@ export async function analyzeBot(
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
-  const payloadLimit =
-    selfImproveInfo(env).provider === "routerai" ? MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI : MAX_REVIEW_PAYLOAD_CHARS;
-  fitBotReviewPayload(payload, payloadLimit, MIN_REVIEW_TRADES);
+  const routerAi = selfImproveInfo(env).provider === "routerai";
+  const payloadLimit = routerAi ? MAX_REVIEW_PAYLOAD_CHARS_ROUTERAI : MAX_REVIEW_PAYLOAD_CHARS;
+  fitBotReviewPayload(payload, payloadLimit, force ? 1 : MIN_REVIEW_TRADES);
 
+  const forceSystem =
+    force
+      ? "\n\nРЕЖИМ ПРИНУДИТЕЛЬНОГО АУДИТА: пороги выборки (5/7/10 сделок) отключены. " +
+        "Дай максимально полезные уроки и предложения по всем переданным сделкам; trade_ids указывай из переданных сделок, но не отклоняй идею только из-за малого их числа. " +
+        "Запреты сохраняются: только спот, без плеча/шортов/усреднения/мартингейла; не расширять стоп без post-exit фактов; initialStopMult ≤ 0.75; риск не увеличивать."
+      : "";
   const messages = [
-    { role: "system" as const, content: BOT_REVIEW_SYSTEM },
+    { role: "system" as const, content: BOT_REVIEW_SYSTEM + forceSystem },
     { role: "user" as const, content: JSON.stringify(payload) },
   ];
   let content: string;
   let model = selfImproveModel(env);
+  let provider: "routerai" | "groq" = routerAi ? "routerai" : "groq";
+  let usage = { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 };
+  const reviewMaxTokens = requireGlm ? 4096 : 1400;
+  const chatOptions = { json: true, temperature: 0.2, maxTokens: reviewMaxTokens, purpose: force ? "force_improvement" : "improvement", botId: bot.id };
+  const chat = async (opts: { json?: boolean; temperature?: number; maxTokens?: number; purpose?: string; botId?: number | null }) => {
+    if (requireGlm) {
+      if (!env.ROUTERAI_API_KEY) throw new Error("GLM недоступен: ROUTERAI_API_KEY не настроен — проверка отложена");
+      const reply = await routerAiChatDetailed(env, messages, opts);
+      return { content: reply.content, model: reply.model, provider: "routerai" as const, usage: reply.usage };
+    }
+    return selfImproveChat(env, messages, opts);
+  };
   try {
-    const reply = await selfImproveChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    const reply = await chat(chatOptions);
     content = reply.content;
     model = reply.model;
+    provider = reply.provider;
+    usage = reply.usage;
   } catch (first) {
     const msg = first instanceof Error ? first.message : String(first);
     if (!/request too large|tokens per minute|\bTPM\b|limit \d+/i.test(msg)) throw first;
     // The model rejected the request for exceeding its TPM limit: shrink the
     // payload once and retry instead of losing the improvement window.
-    fitBotReviewPayload(payload, 5500, MIN_LESSON_TRADE_REFS);
+    fitBotReviewPayload(payload, 5500, force ? 1 : MIN_LESSON_TRADE_REFS);
     messages[1].content = JSON.stringify(payload);
-    const reply = await selfImproveChat(env, messages, { json: true, temperature: 0.2, maxTokens: 1400 });
+    const reply = await chat(chatOptions);
     content = reply.content;
     model = reply.model;
+    provider = reply.provider;
+    usage = reply.usage;
   }
   let parsed = parseJsonObject<any>(content);
   if (!parsed) {
     // Reasoning models sometimes wrap the JSON or answer in prose: one
     // plain-text retry lets parseJsonObject pull the object out.
-    const reply = await selfImproveChat(env, messages, { json: false, temperature: 0.1, maxTokens: 1400 });
+    const reply = await chat({
+      json: false,
+      temperature: 0.1,
+      maxTokens: reviewMaxTokens,
+      purpose: force ? "force_improvement" : "improvement",
+      botId: bot.id,
+    });
     content = reply.content;
     model = reply.model;
+    provider = reply.provider;
+    usage = reply.usage;
     parsed = parseJsonObject<any>(content);
   }
-  if (!parsed) throw new Error("ИИ вернул ответ без JSON");
+  if (!parsed) throw new Error(`ИИ вернул ответ без JSON (${content.length} симв.: ${content.replace(/\s+/g, " ").slice(0, 160)})`);
   const verdict = ["keep", "tune", "rework"].includes(parsed.verdict) ? parsed.verdict : "tune";
   const summary = String(parsed.summary || "").slice(0, 2000);
   const patterns = (Array.isArray(parsed.patterns) ? parsed.patterns : [])
@@ -1125,8 +1192,9 @@ export async function analyzeBot(
     .slice(0, 6);
 
   const analysisRow = await env.DB.prepare(
-    `INSERT INTO bot_analyses (bot_id, strategy_id, summary, verdict, stats, trades_analyzed, patterns, raw, model)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+    `INSERT INTO bot_analyses
+       (bot_id, strategy_id, summary, verdict, stats, trades_analyzed, patterns, raw, model, provider, prompt_tokens, completion_tokens, cost_rub, forced)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
   )
     .bind(
       bot.id,
@@ -1138,6 +1206,11 @@ export async function analyzeBot(
       JSON.stringify(patterns),
       content.slice(0, 12000),
       model,
+      provider,
+      usage.prompt_tokens,
+      usage.completion_tokens,
+      provider === "routerai" ? glmCostRub(usage.prompt_tokens, usage.completion_tokens) : 0,
+      force ? 1 : 0,
     )
     .first<{ id: number }>();
   const analysisId = analysisRow?.id ?? null;
@@ -1187,7 +1260,13 @@ export async function analyzeBot(
     facts,
     slices,
     cached: false,
-    min_closed_trades: MIN_CLOSED_TRADES,
-    min_losing_trades: MIN_LOSING_TRADES,
+    min_closed_trades: force ? 0 : MIN_CLOSED_TRADES,
+    min_losing_trades: force ? 0 : MIN_LOSING_TRADES,
+    provider,
+    model,
+    prompt_tokens: usage.prompt_tokens,
+    completion_tokens: usage.completion_tokens,
+    cost_rub: provider === "routerai" ? glmCostRub(usage.prompt_tokens, usage.completion_tokens) : 0,
+    forced: force,
   };
 }

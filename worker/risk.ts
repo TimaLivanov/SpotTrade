@@ -338,14 +338,22 @@ export async function evaluateRisk(
       dryRun,
     };
   }
+  // A small cash shortfall (e.g. free 196 vs target 200 on a 20 % cap) used
+  // to reject an otherwise valid signal. Allow a modest shrink (up to 15 %)
+  // while staying above the minimum position size; larger gaps still skip.
+  let sized = base;
   if (available < base) {
-    return {
-      approved: false,
-      reason: `Недостаточно свободного баланса: нужно ${base.toFixed(2)}, свободно ${available.toFixed(2)} из ${equity.toFixed(2)} ${risk.quote}`,
-      quoteAmount: 0,
-      balance: equity,
-      dryRun,
-    };
+    if (available >= minQuote && available >= base * 0.85) {
+      sized = available;
+    } else {
+      return {
+        approved: false,
+        reason: `Недостаточно свободного баланса: нужно ${base.toFixed(2)}, свободно ${available.toFixed(2)} из ${equity.toFixed(2)} ${risk.quote}`,
+        quoteAmount: 0,
+        balance: equity,
+        dryRun,
+      };
+    }
   }
 
   // Portfolio heat / exposure caps: applied before the order so correlated
@@ -368,7 +376,7 @@ export async function evaluateRisk(
   const maxTotalExposurePct = Number(risk.maxTotalExposurePct ?? 0);
   if (maxTotalExposurePct > 0) {
     const exposureLimit = (equity * maxTotalExposurePct) / 100;
-    if (openCost + base > exposureLimit + 1e-9) {
+    if (openCost + sized > exposureLimit + 1e-9) {
       return {
         approved: false,
         reason: `Портфельный лимит экспозиции: открыто ${openCost.toFixed(2)} + новый ${base.toFixed(2)} > ${exposureLimit.toFixed(2)} ${risk.quote} (${maxTotalExposurePct}% капитала)`,
@@ -379,7 +387,7 @@ export async function evaluateRisk(
     }
   }
 
-  const quoteAmount = base;
+  const quoteAmount = sized;
   return {
     approved: true,
     reason: `Риск ${(riskAmount * factor).toFixed(2)} ${risk.quote}, размер ${quoteAmount.toFixed(2)} ${risk.quote}${reasonParts.length ? ` (${reasonParts.join("; ")})` : ""}`,

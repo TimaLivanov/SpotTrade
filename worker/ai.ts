@@ -1,5 +1,6 @@
 import { isAdaptiveEngine } from "./profiles";
 import { noteSubrequests } from "./exchanges";
+import { glmBudgetState, recordGlmCall } from "./glmBudget";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import type { NewsDigest } from "./news";
 
@@ -95,10 +96,21 @@ export async function groqChat(
   throw lastError ?? new Error("Groq недоступен");
 }
 
+export interface ChatUsage {
+  prompt_tokens: number;
+  completion_tokens: number;
+  total_tokens: number;
+}
+
 interface ChatOptions {
   json?: boolean;
   temperature?: number;
   maxTokens?: number;
+  /** Accounting label for glm_calls (improvement, signal_review, pending_check, …). */
+  purpose?: string;
+  botId?: number | null;
+  /** When false, the daily GLM request cap is not enforced (default: enforced). */
+  ignoreBudget?: boolean;
 }
 
 /** Provider/model used by the self-improvement loop (read-only diagnostics). */
@@ -126,27 +138,48 @@ export function selfImproveModel(env: Env): string {
   return selfImproveInfo(env).model;
 }
 
+export interface RouterAiReply {
+  content: string;
+  model: string;
+  usage: ChatUsage;
+}
+
+function parseUsage(data: any): ChatUsage {
+  const prompt = Number(data?.usage?.prompt_tokens ?? data?.usage?.input_tokens ?? 0) || 0;
+  const completion = Number(data?.usage?.completion_tokens ?? data?.usage?.output_tokens ?? 0) || 0;
+  const total = Number(data?.usage?.total_tokens ?? prompt + completion) || prompt + completion;
+  return { prompt_tokens: Math.max(0, prompt), completion_tokens: Math.max(0, completion), total_tokens: Math.max(0, total) };
+}
+
 /**
  * RouterAI (OpenAI-compatible) chat call used by the self-improvement loop.
  * GLM-5.3 always thinks, so reasoning effort is forced low to save balance.
+ * Every attempt is recorded in glm_calls (tokens, estimated RUB) and the
+ * daily request cap is enforced before the network call.
  */
-export async function routerAiChat(
+export async function routerAiChatDetailed(
   env: Env,
   messages: Message[],
   options: ChatOptions = {},
-): Promise<string> {
+): Promise<RouterAiReply> {
   if (!env.ROUTERAI_API_KEY) throw new Error("ROUTERAI_API_KEY не настроен");
   const base = (env.ROUTERAI_BASE_URL || "https://routerai.ru/api/v1").replace(/\/+$/, "");
   const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
   const reasoning = env.ROUTERAI_REASONING ?? "low";
   const sendReasoning = Boolean(reasoning) && (model.includes("glm") || Boolean(env.ROUTERAI_REASONING));
   const variants = [true, false].filter((withJson) => (withJson ? Boolean(options.json) : true));
+  if (!options.ignoreBudget) {
+    const budget = await glmBudgetState(env);
+    if (budget.remaining <= 0) {
+      throw new Error(`GLM дневной лимит запросов исчерпан (${budget.used}/${budget.limit}) — пополните/поднимите лимит`);
+    }
+  }
   let lastError: Error | null = null;
 
   for (const withJson of variants) {
     noteSubrequests(1);
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), 20_000);
+    const timer = setTimeout(() => controller.abort(), 35_000);
     let response: Response;
     let data: any = null;
     try {
@@ -170,11 +203,18 @@ export async function routerAiChat(
     } catch (cause) {
       lastError = new Error(
         cause instanceof Error && cause.name === "AbortError"
-          ? "RouterAI не ответил за 20 секунд"
+          ? "RouterAI не ответил за 35 секунд"
           : cause instanceof Error
             ? cause.message
             : String(cause),
       );
+      await recordGlmCall(env, {
+        purpose: options.purpose || "other",
+        bot_id: options.botId ?? null,
+        model,
+        ok: false,
+        error: lastError.message,
+      });
       if (withJson) continue;
       throw lastError;
     } finally {
@@ -184,19 +224,53 @@ export async function routerAiChat(
     if (!response.ok) {
       const message = data?.error?.message || `RouterAI HTTP ${response.status}`;
       lastError = new Error(message);
+      await recordGlmCall(env, {
+        purpose: options.purpose || "other",
+        bot_id: options.botId ?? null,
+        model,
+        ok: false,
+        error: message,
+      });
       // Some providers reject json_object mode: retry once as plain text.
       if (withJson && response.status === 400 && /response.?format|json/i.test(message)) continue;
       throw lastError;
     }
     const content = data?.choices?.[0]?.message?.content;
+    const usage = parseUsage(data);
     if (!content) {
       lastError = new Error("RouterAI вернул пустой ответ");
+      await recordGlmCall(env, {
+        purpose: options.purpose || "other",
+        bot_id: options.botId ?? null,
+        model,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        ok: false,
+        error: lastError.message,
+      });
       if (withJson) continue;
       throw lastError;
     }
-    return content as string;
+    await recordGlmCall(env, {
+      purpose: options.purpose || "other",
+      bot_id: options.botId ?? null,
+      model,
+      prompt_tokens: usage.prompt_tokens,
+      completion_tokens: usage.completion_tokens,
+      ok: true,
+    });
+    return { content: content as string, model, usage };
   }
   throw lastError ?? new Error("RouterAI недоступен");
+}
+
+export async function routerAiChat(
+  env: Env,
+  messages: Message[],
+  options: ChatOptions = {},
+): Promise<string> {
+  const reply = await routerAiChatDetailed(env, messages, options);
+  return reply.content;
 }
 
 /**
@@ -207,18 +281,23 @@ export async function selfImproveChat(
   env: Env,
   messages: Message[],
   options: ChatOptions = {},
-): Promise<{ content: string; model: string; provider: "routerai" | "groq" }> {
+): Promise<{ content: string; model: string; provider: "routerai" | "groq"; usage: ChatUsage }> {
   if (env.ROUTERAI_API_KEY) {
     const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
     try {
-      const content = await routerAiChat(env, messages, options);
-      return { content, model, provider: "routerai" };
+      const reply = await routerAiChatDetailed(env, messages, options);
+      return { content: reply.content, model: reply.model, provider: "routerai", usage: reply.usage };
     } catch (error) {
       console.warn("RouterAI failed for self-improvement, falling back to Groq:", error instanceof Error ? error.message : String(error));
     }
   }
   const content = await groqChat(env, messages, options);
-  return { content, model: env.GROQ_MODEL || "openai/gpt-oss-120b", provider: "groq" };
+  return {
+    content,
+    model: env.GROQ_MODEL || "openai/gpt-oss-120b",
+    provider: "groq",
+    usage: { prompt_tokens: 0, completion_tokens: 0, total_tokens: 0 },
+  };
 }
 
 /**

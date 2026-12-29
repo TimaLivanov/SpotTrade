@@ -73,12 +73,15 @@ import {
 } from "./optimizer";
 import {
   handleUpdate,
+  sendGlmReviewReport,
   sendImprovementProposal,
   sendLearningProgress,
   sendLearningTrialResult,
   sendLearningTrialStarted,
   tgSendStrict,
 } from "./telegram";
+import { runGlmSignalReview, glmReviewStats } from "./glmReview";
+import { glmBudgetState } from "./glmBudget";
 import {
   applyImprovementSwitch,
   ImprovementError,
@@ -1071,10 +1074,11 @@ export default {
       }
 
       if (path === "/api/v1/improvements/run" && method === "POST") {
-        const body = (await request.json().catch(() => ({}))) as { bot_id?: number };
+        const body = (await request.json().catch(() => ({}))) as { bot_id?: number; bot_ids?: number[]; force?: boolean };
         const botId = Number(body.bot_id || 0) || undefined;
+        const botIds = Array.isArray(body.bot_ids) ? body.bot_ids.map(Number).filter((n) => Number.isInteger(n) && n > 0) : undefined;
         resetSubrequestBudget();
-        const summary = await runAutoImprovements(env, { botId });
+        const summary = await runAutoImprovements(env, { botId, botIds, force: Boolean(body.force) });
         await notifyLearningSummary(env, summary);
         return json(summary);
       }
@@ -1318,12 +1322,14 @@ export default {
 
       // --- Bots ---
       if (path === "/api/v1/bots" && method === "GET") {
+        const includeArchived = url.searchParams.get("include_archived") === "1";
         const { results } = await env.DB.prepare(
           `SELECT b.*, e.name as exchange_name, e.exchange as exchange_id, 
            s.name as strategy_name, s.description as strategy_description 
            FROM bots b 
            LEFT JOIN exchanges e ON e.id = b.exchange_account_id 
            LEFT JOIN strategies s ON s.id = b.strategy_id 
+           ${includeArchived ? "" : "WHERE b.archived_at IS NULL"}
            ORDER BY b.id`
         ).all<any>();
         const normalized = (results || []).map((bot: any) => {
@@ -1520,6 +1526,32 @@ export default {
       }
 
       // --- Bot actions ---
+      if (path.match(/^\/api\/v1\/bots\/(\d+)\/archive$/)) {
+        const id = Number(path.match(/^\/api\/v1\/bots\/(\d+)\/archive$/)?.[1]);
+        if (method === "POST") {
+          const bot = await env.DB.prepare("SELECT id, name FROM bots WHERE id = ?").bind(id).first<any>();
+          if (!bot) return error("Bot not found", 404);
+          const open = await env.DB.prepare("SELECT COUNT(*) AS n FROM positions WHERE bot_id = ? AND status = 'open'").bind(id).first<{ n: number }>();
+          if (Number(open?.n || 0) > 0) return error("Нельзя убрать в корзину бота с открытыми позициями", 409);
+          await env.DB.prepare("UPDATE bots SET status = 'stopped', archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(id).run();
+          await logEvent(env, "info", `Бот «${bot.name}» #${id} убран в корзину`, null);
+          return json({ ok: true, archived: id });
+        }
+        if (method === "DELETE") {
+          await env.DB.prepare("UPDATE bots SET archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?").bind(id).run();
+          return json({ ok: true, restored: id });
+        }
+      }
+
+      if (path === "/api/v1/glm/status" && method === "GET") {
+        const [budget, stats, { results }] = await Promise.all([
+          glmBudgetState(env),
+          glmReviewStats(env),
+          env.DB.prepare("SELECT * FROM glm_signal_reviews ORDER BY id DESC LIMIT 30").all<any>(),
+        ]);
+        return json({ budget, stats, reviews: results || [] });
+      }
+
       if (path.match(/^\/api\/v1\/bots\/(\d+)\/run$/)) {
         const id = Number(path.match(/^\/api\/v1\/bots\/(\d+)\/run$/)?.[1]);
         const bot = await env.DB.prepare("SELECT * FROM bots WHERE id = ?")
@@ -1934,15 +1966,15 @@ export default {
         const open = await env.DB.prepare("SELECT COUNT(*) AS total FROM positions WHERE status='open'").first<{ total: number }>();
         if ((open?.total ?? 0) > 0) return error("Нельзя сбросить статистику при открытых позициях", 409);
         const before: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews"]) {
           const row = await env.DB.prepare(`SELECT COUNT(*) AS total FROM ${table}`).first<{ total: number }>().catch(() => ({ total: 0 }));
           before[table] = Number(row?.total || 0);
         }
-        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "signals", "events", "positions", "trades"]) {
+        for (const table of ["trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "glm_signal_reviews", "signals", "events", "positions", "trades", "learning_journal"]) {
           await env.DB.prepare(`DELETE FROM ${table}`).run().catch(() => undefined);
         }
         const removed: Record<string, number> = {};
-        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal"]) {
+        for (const table of ["trades", "positions", "signals", "events", "trade_reviews", "strategy_lessons", "strategy_suggestions", "strategy_versions", "bot_analyses", "strategy_improvements", "bot_strategy_switches", "learning_journal", "glm_signal_reviews"]) {
           removed[table] = before[table] || 0;
         }
         await setSetting(env.DB, "reset_trade_id", "0");
@@ -2829,8 +2861,33 @@ async function learningTick(env: Env): Promise<void> {
   const now = Date.now();
   if (!(await acquireLock(env, "learning_lock", now, 10 * 60_000))) return;
   try {
-    const summary = await runAutoImprovements(env);
+    // Retry previously deferred GLM checks when the budget is available again.
+    let retryBotIds: number[] = [];
+    try {
+      const pending = await env.DB.prepare(
+        "SELECT DISTINCT bot_id FROM strategy_improvements WHERE status = 'pending_glm' AND bot_id IS NOT NULL",
+      ).all<{ bot_id: number }>();
+      retryBotIds = (pending.results || []).map((r) => Number(r.bot_id));
+      if (retryBotIds.length) {
+        const budget = await glmBudgetState(env).catch(() => null);
+        if (budget && budget.remaining > 0) {
+          await env.DB.prepare("UPDATE strategy_improvements SET status = 'retry' WHERE status = 'pending_glm'").run();
+        } else {
+          retryBotIds = [];
+        }
+      }
+    } catch {
+      retryBotIds = [];
+    }
+    const summary = await runAutoImprovements(env, retryBotIds.length ? { botIds: retryBotIds } : {});
     await notifyLearningSummary(env, summary);
+    try {
+      const review = await runGlmSignalReview(env);
+      await sendGlmReviewReport(env, review);
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause);
+      await logEvent(env, "warning", `GLM-разбор спорных сигналов не выполнен: ${message}`.slice(0, 500), null);
+    }
   } catch (cause) {
     const message = cause instanceof Error ? cause.message : String(cause);
     await logEvent(env, "warning", `Цикл обучения не выполнен: ${message}`.slice(0, 500), null);

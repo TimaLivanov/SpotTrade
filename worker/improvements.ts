@@ -28,6 +28,8 @@ import {
   type AnalysisFact,
   type SuggestionChange,
 } from "./lessons";
+import { parseJsonObject, routerAiChatDetailed } from "./ai";
+import { glmBudgetState } from "./glmBudget";
 import { applyStyle, normalizeCoinStyle } from "./profiles";
 import { mergeConfig, type Candle, type Env, type StrategyConfig } from "./types";
 
@@ -69,6 +71,7 @@ export interface ImprovementView {
   gate: unknown;
   evaluation: unknown;
   lesson_ids: number[];
+  provider?: string | null;
   trial_started_at: string | null;
   trial_until: string | null;
   created_at: string;
@@ -136,9 +139,12 @@ function humanizeImprovementError(message: string): string {
   return text || "Неизвестная ошибка";
 }
 
-/** Removes a trailing « · улучш. ИИ #N» from a bot name. */
+/** Removes a trailing improvement suffix from a bot name. */
 function stripImprovementSuffix(name: string): string {
-  const base = String(name || "").replace(/\s*·\s*улучш\. ИИ #\d+\s*$/, "").trim();
+  const base = String(name || "")
+    .replace(/\s*·\s*улучш(?:\.|ено)\s*(?:ИИ|GLM)?\s*#?\s*\d*\s*$/i, "")
+    .replace(/\s*·\s*улучшеный ИИ\s*$/i, "")
+    .trim();
   return base || String(name || "");
 }
 
@@ -166,6 +172,7 @@ function rowToImprovement(row: any): ImprovementView {
     gate: parseJson(row.gate, null),
     evaluation: parseJson(row.evaluation, null),
     lesson_ids: Array.isArray(lessonIds) ? lessonIds.map(Number).filter((n) => Number.isInteger(n)) : [],
+    provider: row.provider ?? null,
     trial_started_at: row.trial_started_at ?? null,
     trial_until: row.trial_until ?? null,
     created_at: row.created_at,
@@ -250,8 +257,9 @@ export async function listSwitches(env: Env, limit = 50): Promise<SwitchView[]> 
 }
 
 function improvementCloneName(sourceName: string, n: number): string {
-  const suffix = ` · улучш. #${n}`;
-  const base = sourceName.slice(0, Math.max(1, 120 - suffix.length));
+  const baseName = stripImprovementSuffix(sourceName);
+  const suffix = ` · улучшено GLM #${n}`;
+  const base = baseName.slice(0, Math.max(1, 120 - suffix.length));
   return `${base}${suffix}`;
 }
 
@@ -285,12 +293,13 @@ const RISK_INCREASE_PATHS = new Set([
 export function validateAutoChanges(
   changes: SuggestionChange[],
   facts: AnalysisFact[],
-  options: { closedTrades?: number } = {},
+  options: { closedTrades?: number; force?: boolean } = {},
 ): { accepted: SuggestionChange[]; rejected: Array<{ change: SuggestionChange; reason: string }> } {
   const accepted: SuggestionChange[] = [];
   const rejected: Array<{ change: SuggestionChange; reason: string }> = [];
   const closedTrades = options.closedTrades;
-  if (closedTrades != null && closedTrades < MIN_STRATEGY_CHANGE_TRADES) {
+  const force = Boolean(options.force);
+  if (!force && closedTrades != null && closedTrades < MIN_STRATEGY_CHANGE_TRADES) {
     const reason =
       `выборка ${closedTrades} закрытых сделок < ${MIN_STRATEGY_CHANGE_TRADES}: ` +
       `менять числовые параметры всей стратегии запрещено (защита от подгонки под шум)`;
@@ -339,7 +348,7 @@ export function validateAutoChanges(
       });
       continue;
     }
-    if (referenced.size < MIN_LESSON_TRADE_REFS) {
+    if (!force && referenced.size < MIN_LESSON_TRADE_REFS) {
       rejected.push({
         change,
         reason:
@@ -404,6 +413,7 @@ export interface AutoImproveSummary {
   created: ImprovementView[];
   applied: Array<{ improvement: ImprovementView; switch: SwitchView }>;
   gate_rejected_items: ImprovementView[];
+  pending: ImprovementView[];
   no_changes: number;
   failed: number;
   skipped: number;
@@ -844,13 +854,15 @@ export async function runBacktestGate(
  */
 export async function runAutoImprovements(
   env: Env,
-  options: { botId?: number } = {},
+  options: { botId?: number; botIds?: number[]; force?: boolean } = {},
 ): Promise<AutoImproveSummary> {
+  const force = Boolean(options.force);
   const summary: AutoImproveSummary = {
     checked: 0,
     created: [],
     applied: [],
     gate_rejected_items: [],
+    pending: [],
     no_changes: 0,
     failed: 0,
     skipped: 0,
@@ -868,54 +880,68 @@ export async function runAutoImprovements(
   summary.progress = evaluation.progress;
 
   // Fail safe: without an explicit pilot list no bot is modified automatically.
+  // A forced improvement names its bots explicitly and bypasses the pilot list.
   const pilotIds = await pilotBotIds(env);
-  if (!pilotIds.size) return summary;
+  const requestedIds = (options.botIds || []).map(Number).filter((n) => Number.isInteger(n) && n > 0);
+  if (!pilotIds.size && !force) return summary;
 
-  const bots = options.botId
-    ? await env.DB.prepare(
-        "SELECT id, name, strategy_id, config, symbols FROM bots WHERE id = ? AND strategy_id IS NOT NULL ORDER BY id",
-      )
-        .bind(options.botId)
-        .all<BotCandidate>()
-    : await env.DB.prepare(
-        "SELECT id, name, strategy_id, config, symbols FROM bots WHERE status = 'running' AND strategy_id IS NOT NULL ORDER BY id",
-      ).all<BotCandidate>();
+  let bots: { results?: BotCandidate[] };
+  if (requestedIds.length) {
+    const placeholders = requestedIds.map(() => "?").join(",");
+    bots = await env.DB.prepare(
+      `SELECT id, name, strategy_id, config, symbols FROM bots WHERE id IN (${placeholders}) AND strategy_id IS NOT NULL ORDER BY id`,
+    )
+      .bind(...requestedIds)
+      .all<BotCandidate>();
+  } else if (options.botId) {
+    bots = await env.DB.prepare(
+      "SELECT id, name, strategy_id, config, symbols FROM bots WHERE id = ? AND strategy_id IS NOT NULL AND archived_at IS NULL ORDER BY id",
+    )
+      .bind(options.botId)
+      .all<BotCandidate>();
+  } else {
+    bots = await env.DB.prepare(
+      "SELECT id, name, strategy_id, config, symbols FROM bots WHERE status = 'running' AND strategy_id IS NOT NULL AND archived_at IS NULL ORDER BY id",
+    ).all<BotCandidate>();
+  }
 
   const now = Date.now();
   for (const bot of bots.results || []) {
     summary.checked += 1;
-    if (!pilotIds.has(Number(bot.id))) {
+    if (!force && !pilotIds.has(Number(bot.id))) {
       summary.skipped_pilot += 1;
       continue;
     }
 
-    // Max once per 24h per bot, even after a failed attempt.
-    const lastAttempt = await env.DB.prepare(
-      "SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ?",
-    )
-      .bind(bot.id)
-      .first<{ t: string | null }>();
-    if (lastAttempt?.t && now - dbTimeMs(lastAttempt.t) < 24 * 60 * 60_000) {
-      summary.skipped += 1;
-      continue;
-    }
+    if (!force) {
+      // Max once per 24h per bot, even after a failed attempt.
+      const lastAttempt = await env.DB.prepare(
+        "SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ? AND status != 'pending_glm'",
+      )
+        .bind(bot.id)
+        .first<{ t: string | null }>();
+      if (lastAttempt?.t && now - dbTimeMs(lastAttempt.t) < 24 * 60 * 60_000) {
+        summary.skipped += 1;
+        continue;
+      }
 
-    // An unevaluated trial blocks another improvement on the same bot lineage.
-    const trial = await env.DB.prepare(
-      `SELECT COUNT(*) AS n FROM bot_strategy_switches
-        WHERE source = 'auto_improvement' AND evaluated_at IS NULL AND reverted_at IS NULL
-          AND (bot_id = ? OR from_bot_id = ? OR to_bot_id = ?)`,
-    )
-      .bind(bot.id, bot.id, bot.id)
-      .first<{ n: number }>();
-    if (Number(trial?.n || 0) > 0) {
-      summary.skipped += 1;
-      continue;
+      // An unevaluated trial blocks another improvement on the same bot lineage.
+      const trial = await env.DB.prepare(
+        `SELECT COUNT(*) AS n FROM bot_strategy_switches
+          WHERE source = 'auto_improvement' AND evaluated_at IS NULL AND reverted_at IS NULL
+            AND (bot_id = ? OR from_bot_id = ? OR to_bot_id = ?)`,
+      )
+        .bind(bot.id, bot.id, bot.id)
+        .first<{ n: number }>();
+      if (Number(trial?.n || 0) > 0) {
+        summary.skipped += 1;
+        continue;
+      }
     }
 
     // Trades closed after the bot's last automatic attempt or the switch that
     // put it on its current strategy are the only ones that can trigger a new
-    // improvement. A manual analysis does NOT reset this counter.
+    // improvement. Force mode reviews ALL closed trades and ignores thresholds.
     const baseline = await env.DB.prepare(
       `SELECT MAX(t) AS t FROM (
          SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ?
@@ -925,7 +951,7 @@ export async function runAutoImprovements(
     )
       .bind(bot.id, bot.id)
       .first<{ t: string | null }>();
-    const since = baseline?.t ?? null;
+    const since = force ? null : (baseline?.t ?? null);
     const sells = await env.DB.prepare(
       `SELECT s.id, COALESCE(s.net_pnl, s.pnl, 0) AS net
          FROM trades s
@@ -939,7 +965,11 @@ export async function runAutoImprovements(
     const recent = sells.results || [];
     const closedSince = recent.length;
     const lossesSince = recent.filter((trade) => Number(trade.net) < 0).length;
-    if (closedSince < 10 || lossesSince < 3) {
+    if (!force && (closedSince < 10 || lossesSince < 3)) {
+      summary.skipped += 1;
+      continue;
+    }
+    if (force && closedSince === 0) {
       summary.skipped += 1;
       continue;
     }
@@ -974,14 +1004,17 @@ export async function runAutoImprovements(
 
     try {
       const result = await analyzeBot(env, bot, {
-        limit: DEFAULT_REVIEW_TRADES,
+        limit: force ? 30 : DEFAULT_REVIEW_TRADES,
         since,
         resultOwner: { strategyId: null, botId: bot.id },
+        force,
+        requireGlm: true,
       });
       const analysisId = result.analysis?.id ?? null;
       const proposedChanges = result.suggestion?.changes ?? [];
       const validation = validateAutoChanges(proposedChanges, result.facts || [], {
         closedTrades: Number(result.stats?.closed || closedSince || 0),
+        force,
       });
       const changes = validation.accepted;
       const rejectedNote = validation.rejected.length
@@ -999,6 +1032,7 @@ export async function runAutoImprovements(
         lessonCandidates,
         (result.trades_used || []).map((trade) => trade.id),
         3,
+        force ? 1 : MIN_LESSON_TRADE_REFS,
       );
       const acceptedLessons = lessonValidation.accepted;
       const rejectedLessonsNote = lessonValidation.rejected.length
@@ -1120,7 +1154,15 @@ export async function runAutoImprovements(
       // and a cost stress test. A lessons-only proposal has no numeric delta to
       // replay and is carried by the deterministic lesson validation + trial.
       let gate: BacktestGateResult;
-      if (changes.length > 0) {
+      if (changes.length > 0 && force) {
+        gate = {
+          evaluated: false,
+          passed: true,
+          lessons_only: false,
+          reason: "принудительное улучшение GLM: пороги и бэктест-гейт не блокируют (по решению пользователя)",
+          symbols: [],
+        };
+      } else if (changes.length > 0) {
         gate = await runBacktestGate(env, {
           botSymbols: bot.symbols,
           recentSymbols: (result.trades_used || []).map((t) => t.symbol),
@@ -1136,7 +1178,7 @@ export async function runAutoImprovements(
           symbols: [],
         };
       }
-      if (gate.evaluated && !gate.passed) {
+      if (gate.evaluated && !gate.passed && !force) {
         const gateNote = `Бэктест-гейт отклонил изменения: ${gate.reason}`.slice(0, 1000);
         await env.DB.prepare(
           `UPDATE strategy_improvements
@@ -1230,7 +1272,7 @@ export async function runAutoImprovements(
       await env.DB.prepare(
         `UPDATE strategy_improvements
             SET clone_strategy_id = ?, analysis_id = ?, status = 'proposed', summary = ?, changes = ?,
-                note = ?, gate = ?, lesson_ids = ?
+                note = ?, gate = ?, lesson_ids = ?, provider = ?
           WHERE id = ?`,
       )
         .bind(
@@ -1241,6 +1283,7 @@ export async function runAutoImprovements(
           improvementNote,
           JSON.stringify(gate),
           JSON.stringify(acceptedLessons.map((lesson) => lesson.id)),
+          result.provider,
           improvementId,
         )
         .run();
@@ -1298,7 +1341,7 @@ export async function runAutoImprovements(
         .bind(bot.id, improvementId)
         .run();
 
-      const shouldApply = changes.length > 0 ? gate.evaluated && gate.passed : true;
+      const shouldApply = force ? true : changes.length > 0 ? gate.evaluated && gate.passed : true;
       await logLearning(env, {
         bot_id: bot.id,
         strategy_id: bot.strategy_id,
@@ -1354,11 +1397,24 @@ export async function runAutoImprovements(
     } catch (cause) {
       const raw = cause instanceof Error ? cause.message : String(cause);
       const message = humanizeImprovementError(raw);
+      const glmUnavailable = /GLM недоступен|ROUTERAI|RouterAI|дневной лимит запросов исчерпан/i.test(raw);
       await env.DB.prepare(
-        "UPDATE strategy_improvements SET status = 'failed', note = ? WHERE id = ?",
+        `UPDATE strategy_improvements SET status = ?, note = ? WHERE id = ?`,
       )
-        .bind(message.slice(0, 300), improvementId)
+        .bind(glmUnavailable ? "pending_glm" : "failed", message.slice(0, 300), improvementId)
         .run();
+      if (glmUnavailable) {
+        await logLearning(env, {
+          bot_id: bot.id,
+          strategy_id: bot.strategy_id,
+          improvement_id: improvementId,
+          kind: "no_changes",
+          title: `Проверка GLM отложена (${bot.name})`,
+          summary: `GLM недоступен: ${message}. Решение не принято, применение отложено до следующего тика.`,
+          details: { error: raw.slice(0, 1000), status: "pending_glm" },
+        });
+        continue;
+      }
       summary.failed += 1;
       await logLearning(env, {
         bot_id: bot.id,
@@ -1725,7 +1781,7 @@ export async function applyImprovementSwitch(
   await snapshotOpenPositions(env, Number(bot.id), improvement.source_strategy_id);
 
   const improvementNo = await improvementLineageNumber(env, Number(bot.id));
-  const nextName = `${stripImprovementSuffix(String(bot.name))} · улучш. ИИ #${improvementNo}`;
+  const nextName = `${stripImprovementSuffix(String(bot.name))} · улучшено GLM #${improvementNo}`;
   const oldStatus = String(bot.status || "stopped");
   const targetStatus = oldStatus === "running" ? "running" : "stopped";
 
@@ -1774,7 +1830,7 @@ export async function applyImprovementSwitch(
     if (!newBotId) throw new Error("Не удалось создать улучшенного бота");
 
     const stopped = await env.DB.prepare(
-      "UPDATE bots SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+      "UPDATE bots SET status = 'stopped', archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
     )
       .bind(bot.id, improvement.source_strategy_id)
       .run();
@@ -1809,7 +1865,7 @@ export async function applyImprovementSwitch(
   } catch (cause) {
     if (oldStopped && oldStatus === "running") {
       await env.DB.prepare(
-        "UPDATE bots SET status = 'running', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+        "UPDATE bots SET status = 'running', archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
       )
         .bind(bot.id, improvement.source_strategy_id)
         .run()
@@ -2026,7 +2082,7 @@ export async function rollbackSwitch(
   let newSwitchId = 0;
   try {
     const stopped = await env.DB.prepare(
-      "UPDATE bots SET status = 'stopped', updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+      "UPDATE bots SET status = 'stopped', archived_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
     )
       .bind(activeBotId, original.to_strategy_id)
       .run();
@@ -2035,7 +2091,7 @@ export async function rollbackSwitch(
     }
     activeStopped = true;
     const resumed = await env.DB.prepare(
-      "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
+      "UPDATE bots SET status = ?, archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ? AND strategy_id = ?",
     )
       .bind(resumeStatus, oldBotId, original.from_strategy_id)
       .run();
@@ -2062,13 +2118,13 @@ export async function rollbackSwitch(
   } catch (cause) {
     if (activeStopped) {
       await env.DB.prepare(
-        "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        "UPDATE bots SET status = ?, archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       )
         .bind(activeStatus, activeBotId)
         .run()
         .catch(() => undefined);
       await env.DB.prepare(
-        "UPDATE bots SET status = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
+        "UPDATE bots SET status = ?, archived_at = NULL, updated_at = CURRENT_TIMESTAMP WHERE id = ?",
       )
         .bind(oldStatus, oldBotId)
         .run()
