@@ -270,6 +270,7 @@ const STOP_WIDENING_PATHS = new Set([
   "indicators.adaptive.initialStopMult",
   "indicators.atr.slMult",
   "exit.stopLossPct",
+  "exit.breakoutExit.emergencyPct",
 ]);
 
 const RISK_INCREASE_PATHS = new Set([
@@ -278,7 +279,33 @@ const RISK_INCREASE_PATHS = new Set([
   "risk.maxPositionQuotePct",
   "risk.maxOpenTrades",
   "risk.dailyLossLimitPct",
+  "risk.maxRiskMultiplier",
 ]);
+
+/**
+ * Hard risk direction check for the expanded Level-1 control:
+ *  - risk sizing/count/daily-loss/bear-size/multiplier may only go down;
+ *  - minEdgeFeeMult (minimum target vs fees) may only go up;
+ *  - dynamicRisk may be enabled but not disabled;
+ *  - portfolio caps: 0 = off, so 0 → positive tightens (allowed), positive → 0
+ *    or a higher positive value loosens (rejected).
+ */
+function riskIncreaseReason(path: string, from: number, to: number): string | null {
+  if (RISK_INCREASE_PATHS.has(path) && to > from) {
+    return "увеличение риска/лимита запрещено (можно только снижать)";
+  }
+  if (path === "risk.dynamicRisk" && from >= 0.5 && to < 0.5) {
+    return "отключение динамического риска запрещено (риск не увеличивать)";
+  }
+  if (path === "risk.minEdgeFeeMult" && to < from) {
+    return "снижение минимального edge к комиссиям запрещено (можно только повышать)";
+  }
+  if (path === "risk.maxTotalRiskPct" || path === "risk.maxTotalExposurePct") {
+    if (to <= 0 && from > 0) return "отключение портфельного лимита запрещено (риск не увеличивать)";
+    if (from > 0 && to > from) return "увеличение портфельного лимита запрещено (можно только снижать)";
+  }
+  return null;
+}
 
 /**
  * Fact check before an improvement may be applied automatically.
@@ -312,23 +339,33 @@ export function validateAutoChanges(
     withPostExit.length >= MIN_SLICE_TRADES && recovered > withPostExit.length / 2;
 
   for (const change of changes) {
-    const from = Number(change.from);
-    const to = Number(change.to);
-    if (change.path === "indicators.adaptive.initialStopMult" && to > 0.75 && to > from) {
-      rejected.push({
-        change,
-        reason: "initialStopMult нельзя повышать выше 0.75 ATR — жёсткий лимит",
-      });
-      continue;
+    const numeric = typeof change.from !== "string" && typeof change.to !== "string";
+    const from = numeric ? Number(change.from) : NaN;
+    const to = numeric ? Number(change.to) : NaN;
+    if (numeric && change.path === "indicators.adaptive.initialStopMult") {
+      if (to > 0.75) {
+        rejected.push({
+          change,
+          reason: "initialStopMult нельзя ставить выше 0.75 ATR — жёсткий лимит",
+        });
+        continue;
+      }
+      if (to <= 0 && from > 0) {
+        rejected.push({
+          change,
+          reason: "отключение жёсткого стопа (initialStopMult=0) запрещено — риск не увеличивать",
+        });
+        continue;
+      }
     }
-    if (RISK_INCREASE_PATHS.has(change.path) && to > from) {
-      rejected.push({
-        change,
-        reason: "увеличение риска/лимита запрещено (можно только снижать)",
-      });
-      continue;
+    if (numeric) {
+      const riskReason = riskIncreaseReason(change.path, from, to);
+      if (riskReason) {
+        rejected.push({ change, reason: riskReason });
+        continue;
+      }
     }
-    if (STOP_WIDENING_PATHS.has(change.path) && to > from) {
+    if (numeric && STOP_WIDENING_PATHS.has(change.path) && to > from) {
       if (!stopsWiderIsJustified) {
         rejected.push({
           change,
@@ -1156,6 +1193,11 @@ export async function runAutoImprovements(
       if (!source) throw new Error("Стратегия бота не найдена");
       const sourceParams = mergeConfig(source.params);
       const cloneParams = applyChanges(sourceParams, changes);
+      // A style bot needs a valid style; if kind was switched to "style"
+      // without an explicit style, default to the conservative "trend" one.
+      if (cloneParams.kind === "style" && !normalizeCoinStyle(cloneParams.style)) {
+        cloneParams.style = "trend";
+      }
 
       // Backtest gate for numeric changes: A/B periods, PF/drawdown/fees streak
       // and a cost stress test. A lessons-only proposal has no numeric delta to
@@ -1249,7 +1291,7 @@ export async function runAutoImprovements(
       const clone = await env.DB.prepare(
         "INSERT INTO strategies (name, kind, description, params) VALUES (?, ?, ?, ?) RETURNING *",
       )
-        .bind(cloneName, source.kind, description, JSON.stringify(cloneParams))
+        .bind(cloneName, cloneParams.kind || source.kind, description, JSON.stringify(cloneParams))
         .first<any>();
       if (!clone) throw new Error("Не удалось создать улучшенную копию стратегии");
       const cloneId = Number(clone.id);

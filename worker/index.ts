@@ -1720,10 +1720,11 @@ export default {
           return error("Повреждённые данные предложения", 500);
         }
         const params = applyChanges(before, changes);
+        if (params.kind === "style" && !params.style) params.style = "trend";
         const updated = await env.DB.prepare(
-          "UPDATE strategies SET params = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
+          "UPDATE strategies SET params = ?, kind = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ? RETURNING *",
         )
-          .bind(JSON.stringify(params), strategyId)
+          .bind(JSON.stringify(params), params.kind, strategyId)
           .first<any>();
         if (!updated) return error("Не удалось применить предложение", 500);
         await env.DB.prepare(

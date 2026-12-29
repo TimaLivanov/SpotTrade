@@ -524,10 +524,11 @@ export interface Lesson {
 export interface SuggestionChange {
   path: string;
   label: string;
-  from: number;
-  to: number;
+  from: number | string;
+  to: number | string;
   reason: string;
   trade_ids: number[];
+  boolean?: boolean;
 }
 
 export interface Suggestion {

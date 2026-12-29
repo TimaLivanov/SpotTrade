@@ -330,7 +330,9 @@ export async function proposeNext(env: Env, session: OptimizeSession): Promise<P
   const parsed = parseJsonObject<{ analysis?: string; changes?: unknown; stop?: boolean }>(reply);
   if (!parsed) throw new Error("ИИ вернул нечитаемый ответ");
   const rationale = String(parsed.analysis || "").trim().slice(0, 600);
-  const changes = validateChanges(current.params, parsed.changes).map((c) => ({ ...c, boolean: !!TUNABLE[c.path]?.boolean }));
+  const changes = validateChanges(current.params, parsed.changes)
+    .filter((c) => !TUNABLE[c.path]?.options)
+    .map((c) => ({ ...c, boolean: !!TUNABLE[c.path]?.boolean }));
   const stop = !!parsed.stop;
   if (!changes.length && !stop) {
     throw new Error(rationale ? `ИИ не предложил допустимых изменений: ${rationale.slice(0, 200)}` : "ИИ не предложил допустимых изменений");

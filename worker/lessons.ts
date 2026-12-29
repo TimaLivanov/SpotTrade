@@ -51,8 +51,9 @@ export interface LessonRow {
 export interface SuggestionChange {
   path: string;
   label: string;
-  from: number;
-  to: number;
+  /** Numbers/booleans as 0/1; enum/concept fields as strings from options. */
+  from: number | string;
+  to: number | string;
   reason: string;
   trade_ids: number[];
   /** Set by the optimizer for on/off parameters (from/to are 0/1). */
@@ -119,46 +120,89 @@ export interface BotStats {
 // Tunable parameters: the ONLY things a suggestion may change.
 // ---------------------------------------------------------------------------
 
+export type TunableValue = number | string;
+
 interface TunableSpec {
   label: string;
-  min: number;
-  max: number;
+  min?: number;
+  max?: number;
   integer?: boolean;
   /** On/off switch, carried as 0/1 in suggestions and stored as a boolean. */
   boolean?: boolean;
+  /** String enum: value must be one of these options. */
+  options?: readonly string[];
 }
 
+/**
+ * Everything the engine reads is exposed to the GLM review (Level 1):
+ * classic indicators, AdaptiveTrend, exit modules (doubleExit, breakoutExit),
+ * marketFilter, execution.entryOrder, portfolio/risk limits and concept
+ * switches (kind/style). Hard prohibitions live in validateAutoChanges:
+ * no leverage/shorts/averaging/martingale, no stop widening without post-exit
+ * facts, initialStopMult <= 0.75, no risk-limit loosening.
+ */
 export const TUNABLE: Record<string, TunableSpec> = {
+  // Concept switches (automatic improvements always apply them on a clone).
+  kind: { label: "Движок (kind)", options: ["classic", "adaptive", "profile", "style"] },
+  style: { label: "Стиль (style)", options: ["trend", "momentum", "flat", "avoid"] },
+
+  // Classic indicators, modules and thresholds.
+  "indicators.ema.enabled": { label: "EMA: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.ema.fast": { label: "Быстрая EMA", min: 3, max: 50, integer: true },
   "indicators.ema.slow": { label: "Медленная EMA", min: 10, max: 200, integer: true },
+  "indicators.rsi.enabled": { label: "RSI: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.rsi.period": { label: "Период RSI", min: 5, max: 30, integer: true },
   "indicators.rsi.buyMin": { label: "RSI: нижняя граница входа", min: 20, max: 60 },
   "indicators.rsi.buyMax": { label: "RSI: верхняя граница входа", min: 50, max: 90 },
   "indicators.rsi.exitAbove": { label: "RSI: выход выше", min: 60, max: 95 },
+  "indicators.macd.enabled": { label: "MACD: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.macd.fast": { label: "MACD быстрый", min: 3, max: 30, integer: true },
   "indicators.macd.slow": { label: "MACD медленный", min: 10, max: 60, integer: true },
   "indicators.macd.signal": { label: "MACD сигнальный", min: 3, max: 20, integer: true },
+  "indicators.bb.enabled": { label: "Боллинджер: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.bb.period": { label: "Период Боллинджера", min: 10, max: 50, integer: true },
   "indicators.bb.stdDev": { label: "Боллинджер σ", min: 1, max: 3.5 },
+  "indicators.volume.enabled": { label: "Объём: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.volume.minRatio": { label: "Объём × среднего", min: 1, max: 5 },
   "indicators.volume.spikeThreshold": { label: "Порог всплеска объёма", min: 1.5, max: 10 },
+  "indicators.volume.spike": { label: "Volume Spike вкл", min: 0, max: 1, boolean: true },
+  "indicators.trend.enabled": { label: "Multi-TF тренд: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.trend.threshold": { label: "Порог тренда", min: 0.005, max: 0.1 },
+  "indicators.atr.enabled": { label: "ATR: модуль вкл", min: 0, max: 1, boolean: true },
   "indicators.atr.period": { label: "Период ATR", min: 5, max: 30, integer: true },
   "indicators.atr.slMult": { label: "Стоп = ATR ×", min: 0.5, max: 5 },
   "indicators.atr.tpMult": { label: "Тейк = ATR ×", min: 0.5, max: 8 },
   "indicators.atr.breakoutThreshold": { label: "Порог пробоя ATR", min: 0.5, max: 6 },
-  "entry.minScore": { label: "Мин. совпадение условий", min: 0, max: 1 },
+  "indicators.atr.breakout": { label: "Volatility Breakout вкл", min: 0, max: 1, boolean: true },
+
+  // Entry/exit of the classic engine.
   "entry.requireAll": { label: "Требовать все условия", min: 0, max: 1, boolean: true },
+  "entry.minScore": { label: "Мин. совпадение условий", min: 0, max: 1 },
+  "entry.maxChasePct": { label: "Погоня: макс. уход от базы, % (0 = выкл)", min: 0, max: 20 },
+  "exit.emaCrossDown": { label: "Выход по кроссу EMA вниз", min: 0, max: 1, boolean: true },
   "exit.takeProfitPct": { label: "Тейк-профит, %", min: 0, max: 30 },
   "exit.stopLossPct": { label: "Стоп-лосс, %", min: 0, max: 15 },
-  "exit.emaCrossDown": { label: "Выход по кроссу EMA вниз", min: 0, max: 1, boolean: true },
-  "risk.riskPerTradePct": { label: "Риск на сделку, %", min: 0.1, max: 5 },
-  "risk.maxPositionQuotePct": { label: "Макс. размер позиции, %", min: 1, max: 100 },
-  "risk.maxOpenTrades": { label: "Макс. открытых позиций на бота", min: 1, max: 20, integer: true },
-  "risk.minConfidence": { label: "Мин. уверенность сигнала", min: 0.3, max: 0.9 },
-  "risk.dailyLossLimitPct": { label: "Дневной лимит убытка, %", min: 1, max: 30 },
-  "ai.minConfidence": { label: "Мин. уверенность ИИ", min: 0.3, max: 0.9 },
-  // AdaptiveTrend (arXiv 2602.11708)
+
+  // Double exit + adaptive target.
+  "exit.doubleExit.enabled": { label: "Двойной выход вкл", min: 0, max: 1, boolean: true },
+  "exit.doubleExit.partialExitRatio": { label: "Доля частичного выхода", min: 0.05, max: 0.95 },
+  "exit.doubleExit.trailingStop": { label: "Трейлинг после части, ATR ×", min: 0.5, max: 6 },
+  "exit.doubleExit.partialTakeAtrMult": { label: "Частичный тейк, ATR ×", min: 0.5, max: 4 },
+  "exit.doubleExit.adaptiveTarget.enabled": { label: "Адаптивный тейк вкл", min: 0, max: 1, boolean: true },
+  "exit.doubleExit.adaptiveTarget.baseRewardRisk": { label: "Адаптивный тейк: R:R", min: 0.5, max: 5 },
+  "exit.doubleExit.adaptiveTarget.atrMultiplier": { label: "Адаптивный тейк: ATR ×", min: 0.5, max: 6 },
+  "exit.doubleExit.adaptiveTarget.trendInfluence": { label: "Адаптивный тейк: влияние тренда", min: 0, max: 1 },
+  "exit.doubleExit.adaptiveTarget.volatilityInfluence": { label: "Адаптивный тейк: влияние волатильности", min: 0, max: 1 },
+  "exit.doubleExit.adaptiveTarget.maxTPvsCurrent": { label: "Адаптивный тейк: макс. над ценой", min: 0.05, max: 1 },
+
+  // Breakout exit module (level_exit.ts).
+  "exit.breakoutExit.enabled": { label: "Выход по пробою уровня вкл", min: 0, max: 1, boolean: true },
+  "exit.breakoutExit.lookbackBars": { label: "Пробой: окно поддержки, 1h баров", min: 24, max: 1000, integer: true },
+  "exit.breakoutExit.confirmBars": { label: "Пробой: подтверждающих баров", min: 1, max: 10, integer: true },
+  "exit.breakoutExit.resetPct": { label: "Пробой: сброс выше уровня, %", min: 0.05, max: 5 },
+  "exit.breakoutExit.emergencyPct": { label: "Пробой: аварийный стоп, %", min: 0, max: 30 },
+
+  // AdaptiveTrend (arXiv 2602.11708).
   "indicators.adaptive.lookback": { label: "Момент: окно, 4h баров", min: 6, max: 60, integer: true },
   "indicators.adaptive.entryThreshold": { label: "Момент: порог входа, %", min: -5, max: 15 },
   "indicators.adaptive.atrMult": { label: "Трейлинг: ATR ×", min: 1.5, max: 5 },
@@ -172,54 +216,85 @@ export const TUNABLE: Record<string, TunableSpec> = {
   "indicators.adaptive.bearSizeFactor": { label: "Размер в медвежьем режиме ×", min: 0, max: 1 },
   "indicators.adaptive.coinMomentumDays": { label: "Момент монеты: окно, дней (0 = выкл)", min: 0, max: 30, integer: true },
   "indicators.adaptive.momentumExit": { label: "Выход по моменту ниже, % (0 = выкл)", min: -20, max: 5 },
+  "indicators.adaptive.cooldownStopBars": { label: "Пауза после стопа, 4h баров", min: 0, max: 24, integer: true },
+  "indicators.adaptive.entryEma": { label: "1h EMA-фильтр входа", options: ["off", "up"] },
+  "indicators.adaptive.btcGate": { label: "BTC-гейт вкл", min: 0, max: 1, boolean: true },
+  "indicators.adaptive.fixedTarget": { label: "Фиксированный тейк вкл", min: 0, max: 1, boolean: true },
+
+  // Risk, costs and portfolio limits.
+  "risk.riskPerTradePct": { label: "Риск на сделку, %", min: 0.1, max: 5 },
+  "risk.maxPositionQuotePct": { label: "Макс. размер позиции, %", min: 1, max: 100 },
+  "risk.maxOpenTrades": { label: "Макс. открытых позиций на бота", min: 1, max: 20, integer: true },
+  "risk.minConfidence": { label: "Мин. уверенность сигнала", min: 0.3, max: 0.9 },
+  "risk.dailyLossLimitPct": { label: "Дневной лимит убытка, %", min: 1, max: 30 },
+  "risk.minPositionQuote": { label: "Мин. размер позиции, quote", min: 5, max: 1000 },
+  "risk.minPositionSharePct": { label: "Мин. доля от макс. позиции, %", min: 0, max: 100 },
+  "risk.minEdgeFeeMult": { label: "Мин. цель = комиссии ×", min: 1, max: 20 },
+  "risk.dynamicRisk": { label: "Динамический риск вкл", min: 0, max: 1, boolean: true },
+  "risk.maxRiskMultiplier": { label: "Потолок множителя риска", min: 1, max: 2 },
+  "risk.maxTotalRiskPct": { label: "Портфельный лимит риска, % (0 = выкл)", min: 0, max: 20 },
+  "risk.maxTotalExposurePct": { label: "Портфельный лимит экспозиции, % (0 = выкл)", min: 0, max: 100 },
+  "ai.minConfidence": { label: "Мин. уверенность ИИ", min: 0.3, max: 0.9 },
+
+  // Market-level entry filter.
+  "marketFilter.enabled": { label: "Фильтр рынка вкл", min: 0, max: 1, boolean: true },
+  "marketFilter.btcRegimeMode": { label: "Фильтр BTC-режима", options: ["off", "size", "block"] },
+  "marketFilter.btcDailyDropPct": { label: "BTC слабый: падение 30д, %", min: 1, max: 50 },
+  "marketFilter.btcDrawdownPct": { label: "BTC слабый: просадка от пика, %", min: 1, max: 50 },
+  "marketFilter.btcWeakSizeFactor": { label: "BTC слабый: размер ×", min: 0.1, max: 1 },
+  "marketFilter.minTurnoverQuote": { label: "Мин. оборот 24ч, USDT", min: 0, max: 100000000 },
+  "marketFilter.minAtrPct": { label: "ATR 4h: минимум, %", min: 0, max: 20 },
+  "marketFilter.maxAtrPct": { label: "ATR 4h: максимум, %", min: 0, max: 30 },
+  "marketFilter.minCoinReturn30dPct": { label: "Мин. доходность монеты 30д, %", min: -50, max: 20 },
+
+  // Execution.
+  "execution.entryOrder": { label: "Тип входа (лимит/маркет)", options: ["limit", "market"] },
 };
 
+/** Numeric/boolean tunables only — used by the numeric optimizer UI. */
 export function tunableList(config: StrategyConfig): Array<{ path: string; label: string; value: number; min: number; max: number }> {
-  return Object.entries(TUNABLE).map(([path, spec]) => ({
-    path,
-    label: spec.label,
-    value: Number(getPath(config, path)),
-    min: spec.min,
-    max: spec.max,
-  }));
+  return Object.entries(TUNABLE)
+    .filter(([, spec]) => !spec.options)
+    .map(([path, spec]) => ({
+      path,
+      label: spec.label,
+      value: Number(getPath(config, path)),
+      min: spec.min ?? 0,
+      max: spec.max ?? 1,
+    }));
 }
 
-/**
- * Tunables that really affect the AdaptiveTrend engine. Offering the classic
- * indicator/ATR parameters to the review produced suggestions like rsi.buyMin
- * or atr.slMult that the adaptive replay never reads (the backtest gate then
- * rejects them as no-ops, wasting the improvement window).
- */
-const ADAPTIVE_REVIEW_PATHS = new Set([
-  "indicators.ema.fast",
-  "indicators.ema.slow",
-  "indicators.rsi.period",
-  "indicators.adaptive.lookback",
-  "indicators.adaptive.entryThreshold",
-  "indicators.adaptive.atrMult",
-  "indicators.adaptive.atrPeriod",
-  "indicators.adaptive.initialStopMult",
-  "indicators.adaptive.rsDays",
-  "indicators.adaptive.rsMin",
-  "indicators.adaptive.regimeDays",
-  "indicators.adaptive.regimeBullPct",
-  "indicators.adaptive.regimeBearPct",
-  "indicators.adaptive.bearSizeFactor",
-  "indicators.adaptive.coinMomentumDays",
-  "indicators.adaptive.momentumExit",
-  "exit.takeProfitPct",
-  "risk.riskPerTradePct",
-  "risk.maxPositionQuotePct",
-  "risk.maxOpenTrades",
-  "risk.minConfidence",
-  "risk.dailyLossLimitPct",
-  "ai.minConfidence",
-]);
+export interface TunableEntry {
+  path: string;
+  label: string;
+  value: number | string;
+  min?: number;
+  max?: number;
+  boolean?: boolean;
+  options?: readonly string[];
+}
 
-function reviewTunables(config: StrategyConfig) {
-  const list = tunableList(config);
-  if (!isAdaptiveEngine(config)) return list;
-  return list.filter((item) => ADAPTIVE_REVIEW_PATHS.has(item.path));
+/** Full tunable list for the GLM review, including enum/concept switches. */
+export function tunableListAll(config: StrategyConfig): TunableEntry[] {
+  return Object.entries(TUNABLE).map(([path, spec]) => {
+    const raw = getPath(config, path);
+    if (spec.options) {
+      return {
+        path,
+        label: spec.label,
+        value: typeof raw === "string" ? raw : "",
+        options: spec.options,
+      };
+    }
+    return {
+      path,
+      label: spec.label,
+      value: Number(raw),
+      min: spec.min ?? 0,
+      max: spec.max ?? 1,
+      boolean: spec.boolean,
+    };
+  });
 }
 
 function getPath(obj: unknown, path: string): unknown {
@@ -270,17 +345,30 @@ export function diffConfigs(before: unknown, after: unknown): VersionRow["change
   return changes.sort((x, y) => x.path.localeCompare(y.path));
 }
 
-function normalizeNumber(spec: TunableSpec, value: unknown): number | null {
+function normalizeTunable(spec: TunableSpec, value: unknown): number | string | null {
+  if (spec.options) {
+    const text = String(value ?? "").trim();
+    return spec.options.includes(text) ? text : null;
+  }
   const n = Number(value);
   if (!Number.isFinite(n)) return null;
-  const clamped = Math.min(spec.max, Math.max(spec.min, n));
+  const min = spec.min ?? 0;
+  const max = spec.max ?? 1;
+  const clamped = Math.min(max, Math.max(min, n));
   if (spec.boolean) return clamped >= 0.5 ? 1 : 0;
   return spec.integer ? Math.round(clamped) : Math.round(clamped * 1000) / 1000;
 }
 
-/** The stored value for a tunable: booleans come back as true/false, numbers as numbers. */
-export function tunableValue(path: string, value: number): number | boolean {
-  return TUNABLE[path]?.boolean ? value >= 0.5 : value;
+/** The stored value for a tunable: booleans → true/false, enums → string, numbers → number. */
+export function tunableValue(path: string, value: number | string): number | boolean | string {
+  const spec = TUNABLE[path];
+  if (spec?.options) return String(value);
+  return spec?.boolean ? Number(value) >= 0.5 : Number(value);
+}
+
+/** Full review tunable list: every field/module/switch the engine reads. */
+function reviewTunables(config: StrategyConfig) {
+  return tunableListAll(config);
 }
 
 // ---------------------------------------------------------------------------
@@ -448,10 +536,22 @@ export function validateChanges(config: StrategyConfig, raw: unknown): Suggestio
     const path = String((item as any).path || "").trim();
     const spec = TUNABLE[path];
     if (!spec || seen.has(path)) continue;
-    const current = Number(getPath(config, path));
-    if (!Number.isFinite(current)) continue;
-    const to = normalizeNumber(spec, (item as any).to);
-    if (to === null || Math.abs(to - current) < 1e-9) continue;
+    const rawCurrent = getPath(config, path);
+    let current: number | string;
+    if (spec.options) {
+      current = typeof rawCurrent === "string" ? rawCurrent : "";
+    } else {
+      const num = Number(rawCurrent);
+      if (!Number.isFinite(num)) continue;
+      current = num;
+    }
+    const to = normalizeTunable(spec, (item as any).to);
+    if (to === null) continue;
+    if (typeof current === "string" || typeof to === "string") {
+      if (String(to) === String(current)) continue;
+    } else if (Math.abs(Number(to) - Number(current)) < 1e-9) {
+      continue;
+    }
     seen.add(path);
     out.push({
       path,
@@ -479,7 +579,7 @@ export function applyTunableValues(config: StrategyConfig, incoming: unknown): S
   for (const [path, spec] of Object.entries(TUNABLE)) {
     const raw = getPath(incoming, path);
     if (raw === undefined) continue;
-    const value = normalizeNumber(spec, raw);
+    const value = normalizeTunable(spec, raw);
     if (value === null) continue;
     next = setPath(next, path, tunableValue(path, value));
   }
@@ -491,7 +591,7 @@ export function applyChanges(config: StrategyConfig, changes: SuggestionChange[]
   for (const change of changes) {
     const spec = TUNABLE[change.path];
     if (!spec) continue;
-    const to = normalizeNumber(spec, change.to);
+    const to = normalizeTunable(spec, change.to);
     if (to === null) continue;
     next = setPath(next, change.path, tunableValue(change.path, to));
   }
@@ -717,7 +817,10 @@ const BOT_REVIEW_SYSTEM =
   "ATR, объём, расстояние до стопа/тейка, score, момент/RS/режим BTC). Пример хорошего урока: «Не входить, если цена в пределах 1 % от 20-барного максимума». " +
   "Пример плохого: «Быть осторожнее». Максимум 5 уроков, каждый — одно предложение до 200 символов, с trade_ids из разобранных сделок (не менее " +
   `${MIN_LESSON_TRADE_REFS} сделок). ` +
-  "Предложения — только из списка tunable_parameters (строки [path, текущее значение, min, max]), значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
+  "Предложения — только из списка tunable_parameters: числовые/переключатели заданы как [path, текущее значение, min, max] (переключатели 0/1), перечисления — [path, текущее значение, 'enum', 'v1|v2|...'] и to должно быть строкой из options. Значение в пределах min/max, с числовым обоснованием и номерами сделок. " +
+  "Можно менять концепцию и модули (kind, style, doubleExit, breakoutExit, marketFilter, execution.entryOrder, включение/выключение индикаторов и адаптивных фильтров) — автоулучшение всегда применяет изменения на КЛОНЕ, оригинал не трогается. " +
+  "Если kind=classic, движок читает классические индикаторы (EMA/RSI/MACD/BB/объём/тренд/ATR) и exit.*; если kind=adaptive/profile/style — блок indicators.adaptive, marketFilter и модули выходов; не предлагай поля, которые выбранный kind не читает, без смены kind. " +
+  "Жёсткие запреты (предложения, нарушающие их, будут отклонены): только спот, без плеча/шортов/усреднения/мартингейла; initialStopMult ≤ 0.75 и нельзя отключать жёсткий стоп (0); не расширять стоп (initialStopMult, atr.slMult, stopLossPct, breakoutExit.emergencyPct) без post-exit фактов; не увеличивать риск и не ослаблять защиту (riskPerTradePct, maxPositionQuotePct, maxOpenTrades, dailyLossLimitPct, bearSizeFactor, maxRiskMultiplier, maxTotalRiskPct/maxTotalExposurePct, dynamicRisk, minEdgeFeeMult — только строже или без изменений). " +
   `В trade_ids предложения укажи не менее ${MIN_LESSON_TRADE_REFS} разобранных сделок. Максимум 4 предложения. ` +
   "Верни СТРОГО JSON:\n" +
   "{\n" +
@@ -765,29 +868,59 @@ export interface BotAnalysisResult {
  * exit mechanics actually drive the trades.
  */
 export function strategyEngineSummary(config: StrategyConfig): string {
+  const risk = config.risk;
+  const mf = config.marketFilter;
+  const de = config.exit.doubleExit;
+  const bk = config.exit.breakoutExit;
+  const riskLine =
+    `риск: на сделку ${risk.riskPerTradePct}%, макс. позиция ${risk.maxPositionQuotePct}%, макс. позиций ${risk.maxOpenTrades}, ` +
+    `дневной лимит убытка ${risk.dailyLossLimitPct}%, мин. уверенность ${risk.minConfidence}, мин. цель ${risk.minEdgeFeeMult}×комиссий, ` +
+    `динамический риск ${risk.dynamicRisk ? "вкл" : "выкл"} (потолок ×${risk.maxRiskMultiplier}), ` +
+    `портфельные лимиты риск ${risk.maxTotalRiskPct}% / экспозиция ${risk.maxTotalExposurePct}% (0 = выкл), ` +
+    `мин. размер ${risk.minPositionQuote} (${risk.minPositionSharePct}% от макс.);`;
+  const exitLine =
+    `выход: EMA-кросс вниз ${config.exit.emaCrossDown ? "вкл" : "выкл"}, stopLossPct=${config.exit.stopLossPct}, takeProfitPct=${config.exit.takeProfitPct}; ` +
+    `doubleExit ${de?.enabled ? "вкл" : "выкл"} (доля ${de?.partialExitRatio}, трейлинг ${de?.trailingStop}×ATR, частичный тейк ${de?.partialTakeAtrMult}×ATR, ` +
+    `адаптивный тейк ${de?.adaptiveTarget?.enabled ? "вкл" : "выкл"}: R:R ${de?.adaptiveTarget?.baseRewardRisk}, ATR ${de?.adaptiveTarget?.atrMultiplier}, ` +
+    `тренд ${de?.adaptiveTarget?.trendInfluence}, волат. ${de?.adaptiveTarget?.volatilityInfluence}, макс. над ценой ${de?.adaptiveTarget?.maxTPvsCurrent}); ` +
+    `breakoutExit ${bk?.enabled ? "вкл" : "выкл"} (окно ${bk?.lookbackBars} 1h, подтверждение ${bk?.confirmBars} бар, сброс ${bk?.resetPct}%, аварийный стоп ${bk?.emergencyPct}%);`;
+  const filterLine =
+    `marketFilter ${mf?.enabled ? "вкл" : "выкл"} (BTC-режим ${mf?.btcRegimeMode}: падение ${mf?.btcDailyDropPct}%/просадка ${mf?.btcDrawdownPct}%/размер ×${mf?.btcWeakSizeFactor}, ` +
+    `оборот ≥${mf?.minTurnoverQuote} USDT, ATR 4h ${mf?.minAtrPct}–${mf?.maxAtrPct}%, доходность монеты 30д ≥${mf?.minCoinReturn30dPct}%); ` +
+    `вход: requireAll ${config.entry.requireAll ? "да" : "нет"}, minScore ${config.entry.minScore}, maxChasePct ${config.entry.maxChasePct ?? 5}; ` +
+    `исполнение: ${config.execution.entryOrder}, ИИ-фильтр minConfidence ${config.ai.minConfidence};`;
   if (!isAdaptiveEngine(config)) {
     const i = config.indicators;
     return (
-      `Классический движок (${config.timeframe}): EMA ${i.ema.fast}/${i.ema.slow} ${i.ema.enabled ? "вкл" : "выкл"}, ` +
-      `RSI ${i.rsi.buyMin}–${i.rsi.buyMax} ${i.rsi.enabled ? "вкл" : "выкл"}, MACD ${i.macd.fast}/${i.macd.slow}/${i.macd.signal} ${i.macd.enabled ? "вкл" : "выкл"}, ` +
-      `BB ${i.bb.period}/${i.bb.stdDev} ${i.bb.enabled ? "вкл" : "выкл"}, объём ×${i.volume.minRatio} ${i.volume.enabled ? "вкл" : "выкл"}, ` +
-      `ATR период ${i.atr.period}, стоп ${i.atr.slMult}×ATR, тейк ${i.atr.tpMult}×ATR; ` +
-      `выход: EMA-кросс ${config.exit.emaCrossDown ? "вкл" : "выкл"}, stopLossPct=${config.exit.stopLossPct}, takeProfitPct=${config.exit.takeProfitPct}.`
+      `Классический движок (kind=${config.kind}, ${config.timeframe}): ` +
+      `EMA ${i.ema.fast}/${i.ema.slow} ${i.ema.enabled ? "вкл" : "выкл"}, ` +
+      `RSI ${i.rsi.period} диапазон ${i.rsi.buyMin}–${i.rsi.buyMax} выход >${i.rsi.exitAbove} ${i.rsi.enabled ? "вкл" : "выкл"}, ` +
+      `MACD ${i.macd.fast}/${i.macd.slow}/${i.macd.signal} ${i.macd.enabled ? "вкл" : "выкл"}, ` +
+      `BB ${i.bb.period}/${i.bb.stdDev} ${i.bb.enabled ? "вкл" : "выкл"}, ` +
+      `объём ×${i.volume.minRatio} ${i.volume.enabled ? "вкл" : "выкл"}, spike ${i.volume.spike ? "вкл" : "выкл"} ×${i.volume.spikeThreshold}, ` +
+      `тренд ${i.trend.enabled ? "вкл" : "выкл"} порог ${i.trend.threshold}, ATR период ${i.atr.period} стоп ${i.atr.slMult}×ATR тейк ${i.atr.tpMult}×ATR ` +
+      `${i.atr.enabled ? "вкл" : "выкл"}, breakout ${i.atr.breakout ? "вкл" : "выкл"} ×${i.atr.breakoutThreshold}; ` +
+      exitLine +
+      " " +
+      riskLine +
+      " " +
+      filterLine
     );
   }
   const p = config.indicators.adaptive;
-  const mf = config.marketFilter;
-  const fixed = (config.indicators.adaptive as unknown as { fixedTarget?: boolean }).fixedTarget;
+  const fixed = p.fixedTarget;
   return (
-    `AdaptiveTrend (${config.kind}, ${config.timeframe}): вход по моментуму 4h за ${p.lookback} баров при пороге ${p.entryThreshold}% ` +
+    `AdaptiveTrend (kind=${config.kind}${config.style ? `, style=${config.style}` : ""}, ${config.timeframe}): вход по моментуму 4h за ${p.lookback} баров при пороге ${p.entryThreshold}% ` +
     `(BTC-гейт ${p.btcGate ? "вкл" : "выкл"}, 1h EMA-фильтр ${p.entryEma === "up" ? "вкл" : "выкл"}); ` +
     `фильтры: RS${p.rsDays}д ≥ ${p.rsMin}×BTC, моментум монеты ${p.coinMomentumDays}д > 0, режим BTC ${p.regimeDays}д ` +
     `(бык >${p.regimeBullPct}%, медведь <−${p.regimeBearPct}%, bearSizeFactor=${p.bearSizeFactor}); ` +
-    `marketFilter ${mf?.enabled ? "вкл" : "выкл"} (режим ${mf?.btcRegimeMode}, возврат 30д ≥ ${mf?.minCoinReturn30dPct}%, ATR 4h ${mf?.minAtrPct}–${mf?.maxAtrPct}%); ` +
-    `стоп: жёсткий ${p.initialStopMult}×ATR, трейлинг ${p.atrMult}×ATR (ATR ${p.atrPeriod}); ` +
-    `тейк: фиксированный ${fixed === false ? "выкл" : "вкл"}${config.exit.takeProfitPct ? ` ${config.exit.takeProfitPct}%` : ""}, ` +
-    `doubleExit ${config.exit.doubleExit?.enabled ? "вкл" : "выкл"}, momentumExit ${p.momentumExit}%, cooldown после стопа ${p.cooldownStopBars ?? 0} баров 4h; ` +
-    `риск на сделку ${config.risk.riskPerTradePct}%, макс. позиций ${config.risk.maxOpenTrades}, дневной лимит убытка ${config.risk.dailyLossLimitPct}%.`
+    `стоп: жёсткий ${p.initialStopMult}×ATR, трейлинг ${p.atrMult}×ATR (ATR ${p.atrPeriod}), momentumExit ${p.momentumExit}%, ` +
+    `cooldown после стопа ${p.cooldownStopBars ?? 0} баров 4h, фиксированный тейк ${fixed === false ? "выкл" : "вкл"}; ` +
+    exitLine +
+    " " +
+    riskLine +
+    " " +
+    filterLine
   );
 }
 
@@ -1096,13 +1229,15 @@ export async function analyzeBot(
     stats,
     market_slices: compactSlices(slices),
     losing_trades: trades,
-    tunable_parameters: reviewTunables(config).map((t) => [t.path, t.value, t.min, t.max]),
+    tunable_parameters: reviewTunables(config).map((t) =>
+      t.options ? [t.path, t.value, "enum", t.options.join("|")] : [t.path, t.value, t.min, t.max],
+    ),
     existing_lessons: existingLessons
       .filter((l) => l.status !== "disabled")
       .slice(0, 12)
       .map((l) => ({ text: l.text, status: l.status })),
     notes: [
-      "tunable_parameters — массивы [path, текущее значение, min, max].",
+      "tunable_parameters — числовые/переключатели: [path, текущее значение, min, max]; перечисления: [path, текущее значение, 'enum', 'вариант1|вариант2|...'] (в suggestion to — строка).",
       force
         ? "РЕЖИМ ПРИНУДИТЕЛЬНОГО АУДИТА: пороги выборки отключены по решению пользователя. Используй ВСЕ переданные сделки и срезы, даже с малым n; всё равно опирайся на числа, не выдумывай. Уроки и изменения должны ссылаться на trade_ids из разобранных сделок."
         : `Защита от подгонки: уроки/выводы — минимум ${MIN_LESSON_TRADE_REFS} сделок; срезы market_slices — только ok=true (n>=${MIN_SLICE_TRADES}); числовые параметры стратегии — только при stats.closed>=${MIN_STRATEGY_CHANGE_TRADES}.`,

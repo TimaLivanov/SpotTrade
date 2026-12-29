@@ -103,6 +103,7 @@ export interface StrategyConfig {
       enabled: boolean;                          // Включить двойной выход
       partialExitRatio: number;                 // Процент частичного выхода (0.5 = 50%)
       trailingStop: number;                     // Множитель ATR для трейлинга после частичного выхода
+      partialTakeAtrMult: number;               // Множитель ATR для первого (частичного) тейка
       adaptiveTarget: {
         enabled: boolean;                       // Включить адаптивный тейк
         useTechnicalAnalysis?: boolean;         // Старый флаг конфигурации (путь отключён)
@@ -217,6 +218,8 @@ export interface AdaptiveConfig {
   btcGate: boolean;
   /** Close the position when momentum turns below this (%) — 0 = off, exit by trailing stop only. */
   momentumExit: number;
+  /** Fixed backstop target at entry (true by default); false = trailing-stop-only exit. */
+  fixedTarget?: boolean;
 }
 
 export interface Candle {
@@ -294,6 +297,9 @@ export const DEFAULT_ADAPTIVE: AdaptiveConfig = {
   bearSizeFactor: 0.3,
   btcGate: true,
   momentumExit: -10,
+  cooldownStopBars: 0,
+  entryEma: "off",
+  fixedTarget: true,
 };
 
 export const DEFAULT_CONFIG: StrategyConfig = {
@@ -320,6 +326,7 @@ export const DEFAULT_CONFIG: StrategyConfig = {
       enabled: true,                            // Включить двойной выход по умолчанию
       partialExitRatio: 0.6,                   // Частичный выход 60% при достижении тейка
       trailingStop: 2.0,                       // Трейлинг 2x ATR после частичного выхода
+      partialTakeAtrMult: 1,                   // Частичный тейк на +1×ATR от входа
       adaptiveTarget: {
         enabled: true,                          // Включить адаптивный тейк по умолчанию
         baseRewardRisk: 2.5,                   // Базовое соотношение риска к прибыли 2:1 (реалистично)
