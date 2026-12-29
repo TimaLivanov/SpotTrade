@@ -17,6 +17,7 @@ import { learningOverview } from "./learning";
 import { formatGlmBudget, glmBudgetState } from "./glmBudget";
 import { glmReviewStats, type GlmReviewStats } from "./glmReview";
 import { shadowTradeStats } from "./shadow";
+import { buildDailyReport } from "./dailyReport";
 import { executionStats } from "./executionStats";
 import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
@@ -616,6 +617,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
       "/ask &lt;вопрос&gt; — ИИ-аналитик\n" +
       "/learning — обучение: уроки, улучшения, журнал\n" +
       "/glm — остаток запросов GLM и спорные сигналы\n" +
+      "/daily — ежедневная сводка мониторинга\n" +
       "/kill — выключить торговлю\n" +
       "/resume — включить торговлю\n\n" +
       "Этот чат привязан для уведомлений.";
@@ -629,6 +631,7 @@ async function handleCommand(env: Env, chatId: string, text: string): Promise<vo
   if (command === "/trades") return tgSend(env, chatId, await tradesText(env));
   if (command === "/learning") return tgSend(env, chatId, await learningText(env), mainKeyboard);
   if (command === "/glm") return tgSend(env, chatId, await glmText(env), mainKeyboard);
+  if (command === "/daily") return tgSend(env, chatId, (await buildDailyReport(env)).text, mainKeyboard);
 
   if (command === "/start_bot" || command === "/stop_bot") {
     const running = command === "/start_bot";

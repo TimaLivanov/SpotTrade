@@ -97,6 +97,7 @@ import { parseSignal } from "./signal_parser";
 import { isTradableBase } from "./universe";
 import { newsSnapshot, refreshNewsIfDue } from "./news";
 import { closedTradeSlices, learningOverview } from "./learning";
+import { buildDailyReport, sendDailyReport } from "./dailyReport";
 
 const CORS = {
   "Access-Control-Allow-Origin": "*",
@@ -2853,6 +2854,16 @@ export default {
         }
       }
 
+      // --- Daily Telegram monitoring report (preview / manual send) ---
+      if (path === "/api/v1/monitor/daily" && method === "GET") {
+        const result = await buildDailyReport(env);
+        return json(result);
+      }
+      if (path === "/api/v1/monitor/daily/send" && method === "POST") {
+        const result = await sendDailyReport(env, { markSent: false });
+        return json(result);
+      }
+
       return error("Not found", 404);
     } catch (err) {
       console.error("Error:", err);
@@ -2872,12 +2883,27 @@ export default {
       ctx.waitUntil(learningTick(env));
       return;
     }
+    if (event?.cron === DAILY_REPORT_CRON) {
+      ctx.waitUntil(dailyReportTick(env));
+      return;
+    }
     ctx.waitUntil(scheduledTick(env));
   },
 };
 
 /** Cron for the autonomous learning loop; kept out of the minute trading cycle. */
 const LEARNING_CRON = "*/15 * * * *";
+/** Daily Telegram monitoring report: 18:00 UTC = 21:00 MSK. */
+const DAILY_REPORT_CRON = "0 18 * * *";
+
+/** Sends the daily monitoring report once per UTC day. */
+async function dailyReportTick(env: Env): Promise<void> {
+  const day = new Date().toISOString().slice(0, 10);
+  const last = await getSetting(env.DB, "daily_report_day", "").catch(() => "");
+  if (last === day) return;
+  const outcome = await sendDailyReport(env, { markSent: true });
+  if (outcome.sent) await setSetting(env.DB, "daily_report_day", day).catch(() => undefined);
+}
 
 type LearningSummary = Awaited<ReturnType<typeof runAutoImprovements>>;
 
