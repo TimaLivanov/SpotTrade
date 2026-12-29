@@ -280,13 +280,14 @@ export async function runGlmSignalReview(env: Env, options: { maxReviews?: numbe
   }
 
   const budget = await glmBudgetState(env).catch(() => null);
-  if (!budget || budget.remaining <= 0) {
+  if (!budget || budget.blocked || budget.signal_reviews_remaining <= 0) {
     summary.skipped_budget += 1;
     summary.stats = await glmReviewStats(env).catch(() => summary.stats);
     return summary;
   }
-  // Keep one request in reserve for an improvement decision in the same tick.
-  const maxReviews = Math.min(options.maxReviews ?? 3, Math.max(0, budget.remaining - 1));
+  // Signal reviews have their own approved daily cap (24/day); improvements
+  // have a separate cap, so no request needs to be reserved here.
+  const maxReviews = Math.min(options.maxReviews ?? 3, budget.signal_reviews_remaining);
   if (maxReviews <= 0) {
     summary.skipped_budget += 1;
     summary.stats = await glmReviewStats(env).catch(() => summary.stats);

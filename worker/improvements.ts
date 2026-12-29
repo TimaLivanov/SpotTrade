@@ -980,6 +980,13 @@ export async function runAutoImprovements(
       summary.skipped_budget += 1;
       continue;
     }
+    // Approved GLM budget: at most 4 improvements/day and never spend the
+    // monthly reserve. Do not start a new series when the cap is reached.
+    const glmBudget = await glmBudgetState(env).catch(() => null);
+    if (!glmBudget || glmBudget.blocked || glmBudget.improvements_remaining <= 0) {
+      summary.skipped_budget += 1;
+      continue;
+    }
 
     const queued = await env.DB.prepare(
       `INSERT INTO strategy_improvements (bot_id, source_strategy_id, status, closed_since, losses_since)
@@ -1397,7 +1404,8 @@ export async function runAutoImprovements(
     } catch (cause) {
       const raw = cause instanceof Error ? cause.message : String(cause);
       const message = humanizeImprovementError(raw);
-      const glmUnavailable = /GLM недоступен|ROUTERAI|RouterAI|дневной лимит запросов исчерпан/i.test(raw);
+      const glmUnavailable =
+        /GLM недоступен|ROUTERAI|RouterAI|GLM-бюджет|GLM:|дневной лимит|месячный бюджет|месячный лимит|резерв/i.test(raw);
       await env.DB.prepare(
         `UPDATE strategy_improvements SET status = ?, note = ? WHERE id = ?`,
       )

@@ -400,9 +400,11 @@ async function glmText(env: Env): Promise<string> {
   const lines = [
     "🤖 <b>GLM-5.3</b>",
     budget ? escapeHtml(formatGlmBudget(budget)) : "Счётчик недоступен",
-    budget && budget.low
-      ? `⚠️ Осталось мало запросов (${budget.remaining} ≤ порога ${budget.low_threshold}) — скоро потребуется пополнение RouterAI.`
-      : null,
+    budget && budget.blocked
+      ? `🛑 ${escapeHtml(budget.blocked_reason || "GLM-проверки остановлены, пополните RouterAI")}`
+      : budget && budget.low
+        ? `⚠️ Запросов GLM осталось мало: разборы сигналов ${budget.signal_reviews_remaining}, улучшения ${budget.improvements_remaining}.`
+        : null,
   ].filter(Boolean);
   if (stats) {
     lines.push(

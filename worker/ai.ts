@@ -1,6 +1,6 @@
 import { isAdaptiveEngine } from "./profiles";
 import { noteSubrequests } from "./exchanges";
-import { glmBudgetState, recordGlmCall } from "./glmBudget";
+import { checkGlmBudget, estimateGlmWorstCaseRub, glmBudgetState, recordGlmCall } from "./glmBudget";
 import type { Candle, Env, StrategyConfig, TradeSignal } from "./types";
 import type { NewsDigest } from "./news";
 
@@ -142,6 +142,8 @@ export interface RouterAiReply {
   content: string;
   model: string;
   usage: ChatUsage;
+  finish_reason: string | null;
+  attempts: number;
 }
 
 function parseUsage(data: any): ChatUsage {
@@ -154,8 +156,12 @@ function parseUsage(data: any): ChatUsage {
 /**
  * RouterAI (OpenAI-compatible) chat call used by the self-improvement loop.
  * GLM-5.3 always thinks, so reasoning effort is forced low to save balance.
- * Every attempt is recorded in glm_calls (tokens, estimated RUB) and the
- * daily request cap is enforced before the network call.
+ * Budget is checked BEFORE every network call using the worst-case cost
+ * (estimated prompt + full max_tokens) and the monthly reserve.
+ * Retries: at most ONE explicit retry, and only for a concrete failure
+ * (network/5xx/429, JSON-mode rejection, empty reply, or truncation with
+ * finish_reason=length — then with a larger max_tokens). Every attempt is
+ * recorded in glm_calls with finish_reason and max_tokens.
  */
 export async function routerAiChatDetailed(
   env: Env,
@@ -167,16 +173,18 @@ export async function routerAiChatDetailed(
   const model = env.ROUTERAI_MODEL || "z-ai/glm-5.3";
   const reasoning = env.ROUTERAI_REASONING ?? "low";
   const sendReasoning = Boolean(reasoning) && (model.includes("glm") || Boolean(env.ROUTERAI_REASONING));
-  const variants = [true, false].filter((withJson) => (withJson ? Boolean(options.json) : true));
-  if (!options.ignoreBudget) {
-    const budget = await glmBudgetState(env);
-    if (budget.remaining <= 0) {
-      throw new Error(`GLM дневной лимит запросов исчерпан (${budget.used}/${budget.limit}) — пополните/поднимите лимит`);
-    }
-  }
+  const purpose = options.purpose || "other";
+  let withJson = Boolean(options.json);
+  let maxTokens = Math.max(1, Math.floor(Number(options.maxTokens) || 900));
   let lastError: Error | null = null;
+  let retried = false;
 
-  for (const withJson of variants) {
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    if (!options.ignoreBudget) {
+      const check = await checkGlmBudget(env, { purpose, messages, maxTokens });
+      if (!check.ok) throw new Error(check.reason || "GLM-бюджет исчерпан");
+    }
+    const estimatedRub = estimateGlmWorstCaseRub(messages, maxTokens).rub;
     noteSubrequests(1);
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), 35_000);
@@ -194,28 +202,33 @@ export async function routerAiChatDetailed(
           model,
           messages,
           temperature: options.temperature ?? 0.3,
-          max_tokens: options.maxTokens ?? 900,
+          max_tokens: maxTokens,
           ...(sendReasoning ? { reasoning_effort: reasoning } : {}),
           ...(withJson ? { response_format: { type: "json_object" } } : {}),
         }),
       });
       data = await response.json().catch(() => null);
     } catch (cause) {
-      lastError = new Error(
+      const message =
         cause instanceof Error && cause.name === "AbortError"
           ? "RouterAI не ответил за 35 секунд"
           : cause instanceof Error
             ? cause.message
-            : String(cause),
-      );
+            : String(cause);
+      lastError = new Error(message);
       await recordGlmCall(env, {
-        purpose: options.purpose || "other",
+        purpose,
         bot_id: options.botId ?? null,
         model,
         ok: false,
-        error: lastError.message,
+        error: message,
+        max_tokens: maxTokens,
+        estimated_rub: estimatedRub,
       });
-      if (withJson) continue;
+      if (!retried && attempt < 2) {
+        retried = true;
+        continue;
+      }
       throw lastError;
     } finally {
       clearTimeout(timer);
@@ -225,41 +238,92 @@ export async function routerAiChatDetailed(
       const message = data?.error?.message || `RouterAI HTTP ${response.status}`;
       lastError = new Error(message);
       await recordGlmCall(env, {
-        purpose: options.purpose || "other",
+        purpose,
         bot_id: options.botId ?? null,
         model,
         ok: false,
         error: message,
+        max_tokens: maxTokens,
+        estimated_rub: estimatedRub,
       });
-      // Some providers reject json_object mode: retry once as plain text.
-      if (withJson && response.status === 400 && /response.?format|json/i.test(message)) continue;
+      if (!retried && attempt < 2) {
+        // JSON mode rejected by the provider: retry once as plain text.
+        if (withJson && response.status === 400 && /response.?format|json/i.test(message)) {
+          retried = true;
+          withJson = false;
+          continue;
+        }
+        // Explicit transient server/rate error: one retry only.
+        if (response.status === 429 || response.status >= 500) {
+          retried = true;
+          continue;
+        }
+      }
       throw lastError;
     }
-    const content = data?.choices?.[0]?.message?.content;
+
+    const choice = data?.choices?.[0];
+    const content = choice?.message?.content;
+    const finishReason: string | null = choice?.finish_reason ? String(choice.finish_reason) : null;
     const usage = parseUsage(data);
+
     if (!content) {
       lastError = new Error("RouterAI вернул пустой ответ");
       await recordGlmCall(env, {
-        purpose: options.purpose || "other",
+        purpose,
         bot_id: options.botId ?? null,
         model,
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
         ok: false,
         error: lastError.message,
+        finish_reason: finishReason,
+        max_tokens: maxTokens,
+        estimated_rub: estimatedRub,
       });
-      if (withJson) continue;
+      if (!retried && attempt < 2) {
+        retried = true;
+        continue;
+      }
       throw lastError;
     }
+
+    if (finishReason === "length") {
+      // The answer was cut off by max_tokens (money for these tokens is already
+      // spent). Never retry blindly with the same limit: one retry with room.
+      lastError = new Error("GLM обрезал ответ по лимиту max_tokens (finish_reason=length)");
+      await recordGlmCall(env, {
+        purpose,
+        bot_id: options.botId ?? null,
+        model,
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        ok: false,
+        error: lastError.message,
+        finish_reason: finishReason,
+        max_tokens: maxTokens,
+        estimated_rub: estimatedRub,
+      });
+      if (!retried && attempt < 2) {
+        retried = true;
+        maxTokens = Math.min(8192, Math.max(maxTokens * 2, 1024));
+        continue;
+      }
+      throw lastError;
+    }
+
     await recordGlmCall(env, {
-      purpose: options.purpose || "other",
+      purpose,
       bot_id: options.botId ?? null,
       model,
       prompt_tokens: usage.prompt_tokens,
       completion_tokens: usage.completion_tokens,
       ok: true,
+      finish_reason: finishReason,
+      max_tokens: maxTokens,
+      estimated_rub: estimatedRub,
     });
-    return { content: content as string, model, usage };
+    return { content: content as string, model, usage, finish_reason: finishReason, attempts: attempt };
   }
   throw lastError ?? new Error("RouterAI недоступен");
 }

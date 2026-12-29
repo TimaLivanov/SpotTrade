@@ -81,7 +81,7 @@ import {
   tgSendStrict,
 } from "./telegram";
 import { runGlmSignalReview, glmReviewStats } from "./glmReview";
-import { glmBudgetState } from "./glmBudget";
+import { checkGlmBudget, glmBudgetState } from "./glmBudget";
 import {
   applyImprovementSwitch,
   ImprovementError,
@@ -1552,6 +1552,27 @@ export default {
         return json({ budget, stats, reviews: results || [] });
       }
 
+      // Pre-call budget check without a network request: lets us verify that
+      // the daily/monthly caps and the reserve block a call before it is sent.
+      if (path === "/api/v1/glm/budget-check" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as {
+          purpose?: string;
+          messages?: Array<{ content?: string }>;
+          max_tokens?: number;
+        };
+        const messages =
+          Array.isArray(body.messages) && body.messages.length
+            ? body.messages.map((m) => ({ content: String(m?.content || "") }))
+            : [{ content: "ping" }];
+        const maxTokens = Math.max(1, Math.min(8192, Number(body.max_tokens || 512)));
+        const check = await checkGlmBudget(env, {
+          purpose: String(body.purpose || "other"),
+          messages,
+          maxTokens,
+        });
+        return json(check);
+      }
+
       if (path.match(/^\/api\/v1\/bots\/(\d+)\/run$/)) {
         const id = Number(path.match(/^\/api\/v1\/bots\/(\d+)\/run$/)?.[1]);
         const bot = await env.DB.prepare("SELECT * FROM bots WHERE id = ?")
@@ -2870,7 +2891,7 @@ async function learningTick(env: Env): Promise<void> {
       retryBotIds = (pending.results || []).map((r) => Number(r.bot_id));
       if (retryBotIds.length) {
         const budget = await glmBudgetState(env).catch(() => null);
-        if (budget && budget.remaining > 0) {
+        if (budget && !budget.blocked && budget.improvements_remaining > 0) {
           await env.DB.prepare("UPDATE strategy_improvements SET status = 'retry' WHERE status = 'pending_glm'").run();
         } else {
           retryBotIds = [];
