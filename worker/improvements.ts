@@ -916,7 +916,7 @@ export async function runAutoImprovements(
     if (!force) {
       // Max once per 24h per bot, even after a failed attempt.
       const lastAttempt = await env.DB.prepare(
-        "SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ? AND status != 'pending_glm'",
+        "SELECT MAX(created_at) AS t FROM strategy_improvements WHERE bot_id = ? AND status NOT IN ('pending_glm','retry')",
       )
         .bind(bot.id)
         .first<{ t: string | null }>();
