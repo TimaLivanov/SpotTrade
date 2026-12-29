@@ -1552,6 +1552,17 @@ export default {
         return json({ budget, stats, reviews: results || [] });
       }
 
+      // Manual trigger for the batched GLM signal review (same code path as the
+      // 15-minute learning tick); respects the daily GLM budget and caps.
+      if (path === "/api/v1/glm/review/run" && method === "POST") {
+        const body = (await request.json().catch(() => ({}))) as { max_batches?: number; max_reviews?: number };
+        const summary = await runGlmSignalReview(env, {
+          maxBatches: body.max_batches != null ? Number(body.max_batches) : undefined,
+          maxReviews: body.max_reviews != null ? Number(body.max_reviews) : undefined,
+        });
+        return json({ ok: true, summary });
+      }
+
       // Pre-call budget check without a network request: lets us verify that
       // the daily/monthly caps and the reserve block a call before it is sent.
       if (path === "/api/v1/glm/budget-check" && method === "POST") {

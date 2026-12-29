@@ -15,7 +15,7 @@ import {
 } from "./improvements";
 import { learningOverview } from "./learning";
 import { formatGlmBudget, glmBudgetState } from "./glmBudget";
-import { glmReviewStats } from "./glmReview";
+import { glmReviewStats, type GlmReviewStats } from "./glmReview";
 import type { ClosedTradeStats, MarketSlices, SliceStat } from "./learning";
 
 export async function tgSend(
@@ -409,9 +409,12 @@ async function glmText(env: Env): Promise<string> {
   if (stats) {
     lines.push(
       "",
-      `<b>Спорные сигналы (всего ${stats.total}):</b>`,
+      `<b>Спорные сигналы (всего ${stats.total}, оценено ${stats.evaluated}):</b>`,
       `Одобрил бы: ${stats.approved} · 1ч ${fmt(stats.approved_avg_1h)} · 4ч ${fmt(stats.approved_avg_4h)} · 24ч ${fmt(stats.approved_avg_24h)}`,
       `Отклонил бы: ${stats.held} · 1ч ${fmt(stats.held_avg_1h)} · 4ч ${fmt(stats.held_avg_4h)} · 24ч ${fmt(stats.held_avg_24h)}`,
+      `Упущенная прибыль (отклонил): ср. ${fmt(stats.held_missed_profit_avg)} · макс. ${fmt(stats.held_missed_profit_max)} · избежал просадки ${fmt(stats.held_avoided_loss_avg)}`,
+      `Упущенная прибыль (одобрил, но не вошли): ср. ${fmt(stats.approved_missed_profit_avg)} · макс. ${fmt(stats.approved_missed_profit_max)}`,
+      `Гипотетический вход со стопом/тейком: ср. ${fmt(stats.hypothetical_avg_pct)} · TP первым ${stats.tp_first} / SL первым ${stats.sl_first} / без касания ${stats.neither} / оба ${stats.both}`,
     );
   }
   return lines.join("\n");
@@ -419,19 +422,30 @@ async function glmText(env: Env): Promise<string> {
 
 export async function sendGlmReviewReport(
   env: Env,
-  summary: { collected: number; reviewed: number; evaluated: number; skipped_budget: number; failed: number; stats: { total: number; approved: number; held: number; approved_avg_1h: number | null; approved_avg_4h: number | null; approved_avg_24h: number | null; held_avg_1h: number | null; held_avg_4h: number | null; held_avg_24h: number | null } },
+  summary: {
+    collected: number;
+    reviewed: number;
+    evaluated: number;
+    requests: number;
+    skipped_budget: number;
+    failed: number;
+    stats: GlmReviewStats;
+  },
 ): Promise<boolean> {
   if (!summary.reviewed && !summary.evaluated) return false;
   try {
     const fmt = (v: number | null) => (v == null ? "—" : `${v >= 0 ? "+" : ""}${v.toFixed(2)}%`);
     const budget = await glmBudgetState(env).catch(() => null);
     const text =
-      `🤖 <b>GLM: фоновый разбор спорных сигналов</b>\n` +
-      `Новых к разбору: ${summary.collected}, GLM проверил: ${summary.reviewed}, оценено по цене: ${summary.evaluated}` +
+      `🤖 <b>GLM: фоновый разбор спорных сигналов (пакетами 5–10)</b>\n` +
+      `Новых к разбору: ${summary.collected}, GLM проверил: ${summary.reviewed} (запросов: ${summary.requests}), оценено по цене: ${summary.evaluated}` +
       (summary.skipped_budget ? `, отложено из-за лимита: ${summary.skipped_budget}` : "") +
-      `\n\n<b>Итоги (${summary.stats.total}):</b>\n` +
+      `\n\n<b>Итоги (${summary.stats.total}, оценено ${summary.stats.evaluated}):</b>\n` +
       `Одобрил бы (${summary.stats.approved}): 1ч ${fmt(summary.stats.approved_avg_1h)}, 4ч ${fmt(summary.stats.approved_avg_4h)}, 24ч ${fmt(summary.stats.approved_avg_24h)}\n` +
-      `Отклонил бы (${summary.stats.held}): 1ч ${fmt(summary.stats.held_avg_1h)}, 4ч ${fmt(summary.stats.held_avg_4h)}, 24ч ${fmt(summary.stats.held_avg_24h)}` +
+      `Отклонил бы (${summary.stats.held}): 1ч ${fmt(summary.stats.held_avg_1h)}, 4ч ${fmt(summary.stats.held_avg_4h)}, 24ч ${fmt(summary.stats.held_avg_24h)}\n` +
+      `Упущенная прибыль (GLM отклонил): ср. ${fmt(summary.stats.held_missed_profit_avg)}, макс. ${fmt(summary.stats.held_missed_profit_max)}, избежал просадки ${fmt(summary.stats.held_avoided_loss_avg)}\n` +
+      `Упущенная прибыль (GLM одобрил, но не вошли): ср. ${fmt(summary.stats.approved_missed_profit_avg)}, макс. ${fmt(summary.stats.approved_missed_profit_max)}\n` +
+      `Гипотетический вход (стоп/тейк): ср. ${fmt(summary.stats.hypothetical_avg_pct)} · TP первым ${summary.stats.tp_first} / SL первым ${summary.stats.sl_first} / без касания ${summary.stats.neither} / оба ${summary.stats.both}` +
       (budget ? `\n\n${escapeHtml(formatGlmBudget(budget))}` : "");
     await sendToAdmin(env, text);
     return true;

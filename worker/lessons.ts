@@ -1,5 +1,6 @@
 import { parseJsonObject, routerAiChatDetailed, selfImproveChat, selfImproveInfo, selfImproveModel } from "./ai";
 import { glmCostRub } from "./glmBudget";
+import { glmReviewExamples, glmReviewStats } from "./glmReview";
 import { logEvent } from "./db";
 import { buildReviewContext, loadClosedTrade } from "./review";
 import { isAdaptiveEngine } from "./profiles";
@@ -800,6 +801,7 @@ export async function botStats(
 const BOT_REVIEW_SYSTEM =
   "Ты — наставник по спотовой алготрейдинговой стратегии (только спот: без плеча, маржи, фьючерсов и шортов). " +
   "Тебе дают описание логики движка (engine), статистику бота (stats: WinRate, Profit Factor, комиссии), " +
+  "второй вердикт GLM по пропущенным сигналам (glm_signal_reviews: одобрил/отклонил и фактическое движение цены, включая упущенную прибыль), " +
   "агрегированные срезы закрытых сделок (market_slices: время выхода МСК, время удержания, причина выхода, символ, режим BTC, тренд 4h) " +
   "и последние УБЫТОЧНЫЕ сделки с контекстом: вход, выход, стоп/тейк, индикаторы на входе, MFE/MAE, post_exit, причина выхода, сигнал и вердикт ИИ при входе. " +
   "Задача: найти ПОВТОРЯЮЩИЕСЯ ошибки и превратить их в (1) уроки — короткие правила, которые ИИ-фильтр будет проверять перед каждым входом, " +
@@ -1033,6 +1035,10 @@ export function fitBotReviewPayload(
     payload.notes = payload.notes.map((n: any) => String(n).slice(0, 180));
   }
   if (size() <= maxChars) return;
+  if (payload.glm_signal_reviews?.examples) delete payload.glm_signal_reviews.examples;
+  if (size() <= maxChars) return;
+  if (payload.glm_signal_reviews) delete payload.glm_signal_reviews;
+  if (size() <= maxChars) return;
 
   // Bulky per-trade extras go first, but every trade context stays.
   for (const trade of trades) {
@@ -1223,11 +1229,19 @@ export async function analyzeBot(
 
   const existingLessons = await listLessons(env, sourceOwner);
   const slices = await closedTradeSlices(env, bot.id);
+  const glmReview = await glmReviewStats(env).catch(() => null);
+  const glmExamples = glmReview && glmReview.total ? await glmReviewExamples(env, 10) : [];
   const payload: any = {
     bot: { id: bot.id, name: bot.name, strategy: strategyName ?? "собственный конфиг", timeframe: config.timeframe },
     engine: strategyEngineSummary(config),
     stats,
     market_slices: compactSlices(slices),
+    glm_signal_reviews: glmReview
+      ? {
+          stats: glmReview,
+          examples: glmExamples,
+        }
+      : undefined,
     losing_trades: trades,
     tunable_parameters: reviewTunables(config).map((t) =>
       t.options ? [t.path, t.value, "enum", t.options.join("|")] : [t.path, t.value, t.min, t.max],
@@ -1247,6 +1261,7 @@ export async function analyzeBot(
         : "exit.stopLossPct / exit.takeProfitPct = 0 означает, что фиксированный процент не задан и стоп/тейк считаются по ATR (indicators.atr.slMult / tpMult).",
       "Движок проверяет стоп-лосс раз в минуту, поэтому выход на 0–1 % хуже стопа — нормальное проскальзывание, а не ошибка.",
       "post_exit_* в excursions — движение цены за 24 ч после выхода: если post_exit_returned_to_entry=false, расширение стопа увеличило бы убыток.",
+      "glm_signal_reviews.stats — итоги второго мнения GLM по пропущенным (неисполненным) сигналам за всё время: held_* = GLM отклонил, approved_* = GLM одобрил, но Groq/исполнение не вошли; missed_profit_avg/max = упущенная прибыль (максимальный рост цены за 24ч после сигнала, %), avoided_loss_avg = глубина падения, которую отказ избежал, hypothetical_avg_pct = средний результат входа со стопом/тейком (первое касание), tp_first/sl_first/neither/both = исходы. examples — последние разобранные сигналы. Если held_missed_profit_avg заметно положителен, отказы отклоняют перспективные входы (предложи смягчить фильтры входа в пределах tunable_parameters); если approved_missed_profit_avg отрицателен или sl_first преобладает — вердикт GLM «buy» ошибочен, усиливать вход не нужно.",
       "Уроки должны дополнять, а не дублировать existing_lessons.",
     ],
   };
